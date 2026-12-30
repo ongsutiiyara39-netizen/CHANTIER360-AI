@@ -356,9 +356,15 @@ async function startServer() {
     }
   }
 
-  const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`CHANTIER360 AI server listening on http://localhost:${port}`);
+  const args = process.argv.slice(2);
+  const getArg = (flag: string): string | undefined => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && args[idx + 1] ? args[idx + 1] : undefined;
+  };
+  const port = Number(getArg('--port') || process.env.PORT) || 3000;
+  const host = getArg('--host') || '0.0.0.0';
+  app.listen(port, host, () => {
+    console.log(`CHANTIER360 AI server listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
   });
 }
 
