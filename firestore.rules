@@ -1,0 +1,361 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Safety Net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Pillar 3: Hardened Global Helpers ===
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasUserProfile() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isCompanyMember(companyId) {
+      return isSignedIn() && hasUserProfile() && getUserProfile().companyId == companyId;
+    }
+
+    function isCompanyDg(companyId) {
+      return isCompanyMember(companyId) && getUserProfile().role == 'dg';
+    }
+
+    function isAssignedToProject(companyId, projectId) {
+      return isCompanyMember(companyId) &&
+        (getUserProfile().role == 'dg' ||
+         (getUserProfile().assignedProjectIds is list &&
+          getUserProfile().assignedProjectIds.size() <= 50 &&
+          projectId in getUserProfile().assignedProjectIds));
+    }
+
+    function isValidAssignedProjects(listVal) {
+      return listVal is list && listVal.size() <= 50 &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 128));
+    }
+
+    // Secure invite discovery for newly signed-in chefs chantier
+    match /{path=**}/invites/{inviteId} {
+      allow list: if isSignedIn() && resource.data.email == request.auth.token.email;
+    }
+
+    // === Pillar 2: Validation Blueprints ===
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'companyId', 'assignedProjectIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'companyId', 'inviteId', 'assignedProjectIds', 'phone', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidString(data.email, 3, 160) &&
+        isValidString(data.displayName, 1, 120) &&
+        (data.role == 'dg' || data.role == 'chef_chantier') &&
+        isValidId(data.companyId) &&
+        (!('inviteId' in data) || isValidString(data.inviteId, 0, 128)) &&
+        isValidAssignedProjects(data.assignedProjectIds) &&
+        (!('phone' in data) || isValidString(data.phone, 0, 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCompany(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'currency', 'defaultTvaRate', 'defaultRetentionRate', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'rccm', 'ifu', 'country', 'currency', 'defaultTvaRate', 'defaultRetentionRate', 'address', 'phone', 'email', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        isValidString(data.name, 1, 160) &&
+        isValidString(data.currency, 1, 16) &&
+        data.defaultTvaRate is number && data.defaultTvaRate >= 0 && data.defaultTvaRate <= 100 &&
+        data.defaultRetentionRate is number && data.defaultRetentionRate >= 0 && data.defaultRetentionRate <= 100 &&
+        (!('rccm' in data) || isValidString(data.rccm, 0, 80)) &&
+        (!('ifu' in data) || isValidString(data.ifu, 0, 80)) &&
+        (!('country' in data) || isValidString(data.country, 0, 80)) &&
+        (!('address' in data) || isValidString(data.address, 0, 240)) &&
+        (!('phone' in data) || isValidString(data.phone, 0, 40)) &&
+        (!('email' in data) || isValidString(data.email, 0, 160)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvite(data) {
+      return data.keys().hasAll(['companyId', 'email', 'role', 'assignedProjectIds', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['companyId', 'email', 'displayName', 'role', 'assignedProjectIds', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.companyId) &&
+        isValidString(data.email, 3, 160) &&
+        (!('displayName' in data) || isValidString(data.displayName, 0, 120)) &&
+        data.role == 'chef_chantier' &&
+        isValidAssignedProjects(data.assignedProjectIds) &&
+        (data.status == 'pending' || data.status == 'accepted' || data.status == 'revoked') &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll(['companyId', 'code', 'name', 'status', 'contractAmount', 'initialBudget', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'companyId', 'code', 'name', 'contractRef', 'clientId', 'location',
+          'workType', 'description', 'contractAmount', 'initialBudget',
+          'startDate', 'endDate', 'status', 'assignedChefId', 'assignedChefEmail',
+          'isDemo', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.companyId) &&
+        isValidString(data.code, 1, 40) &&
+        isValidString(data.name, 1, 180) &&
+        (data.status == 'en_attente' || data.status == 'en_cours' || data.status == 'en_retard' || data.status == 'termine' || data.status == 'archive') &&
+        data.contractAmount is number && data.contractAmount >= 0 &&
+        data.initialBudget is number && data.initialBudget >= 0 &&
+        (!('contractRef' in data) || isValidString(data.contractRef, 0, 80)) &&
+        (!('clientId' in data) || isValidString(data.clientId, 0, 128)) &&
+        (!('location' in data) || isValidString(data.location, 0, 200)) &&
+        (!('workType' in data) || isValidString(data.workType, 0, 120)) &&
+        (!('description' in data) || isValidString(data.description, 0, 2000)) &&
+        (!('startDate' in data) || isValidString(data.startDate, 0, 40)) &&
+        (!('endDate' in data) || isValidString(data.endDate, 0, 40)) &&
+        (!('assignedChefId' in data) || isValidString(data.assignedChefId, 0, 128)) &&
+        (!('assignedChefEmail' in data) || isValidString(data.assignedChefEmail, 0, 160)) &&
+        (!('isDemo' in data) || data.isDemo is bool) &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessRecord(data) {
+      return data.keys().hasAll(['companyId', 'kind', 'payload', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['companyId', 'projectId', 'kind', 'code', 'status', 'isDemo', 'payload', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.companyId) &&
+        isValidString(data.kind, 1, 48) &&
+        (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128)) &&
+        (!('code' in data) || isValidString(data.code, 0, 64)) &&
+        (!('status' in data) || isValidString(data.status, 0, 40)) &&
+        (!('isDemo' in data) || data.isDemo is bool) &&
+        data.payload is map &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // === Collection: /users/{userId} ===
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        (hasUserProfile() && getUserProfile().role == 'dg' && existing().companyId == getUserProfile().companyId)
+      );
+      allow list: if isSignedIn() && hasUserProfile() &&
+        getUserProfile().role == 'dg' &&
+        resource.data.companyId == getUserProfile().companyId;
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().role == 'dg' &&
+            exists(/databases/$(database)/documents/companies/$(incoming().companyId)) &&
+            get(/databases/$(database)/documents/companies/$(incoming().companyId)).data.ownerId == request.auth.uid) ||
+          (incoming().role == 'chef_chantier' &&
+            ('inviteId' in incoming()) &&
+            isValidId(incoming().inviteId) &&
+            exists(/databases/$(database)/documents/companies/$(incoming().companyId)/invites/$(incoming().inviteId)) &&
+            get(/databases/$(database)/documents/companies/$(incoming().companyId)/invites/$(incoming().inviteId)).data.email == request.auth.token.email &&
+            get(/databases/$(database)/documents/companies/$(incoming().companyId)/invites/$(incoming().inviteId)).data.status == 'pending' &&
+            incoming().assignedProjectIds == get(/databases/$(database)/documents/companies/$(incoming().companyId)/invites/$(incoming().inviteId)).data.assignedProjectIds)
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().companyId == existing().companyId &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'updatedAt'])) ||
+          (isCompanyDg(existing().companyId) && incoming().diff(existing()).affectedKeys().hasOnly(['assignedProjectIds', 'displayName', 'phone', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // === Collection: /companies/{companyId} ===
+    match /companies/{companyId} {
+      allow get: if isValidId(companyId) && isCompanyMember(companyId);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(companyId) &&
+        isValidCompany(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(companyId) &&
+        isCompanyDg(companyId) &&
+        isValidCompany(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'rccm', 'ifu', 'country', 'currency',
+          'defaultTvaRate', 'defaultRetentionRate', 'address', 'phone', 'email', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // === Subcollection: /companies/{companyId}/invites/{inviteId} ===
+      match /invites/{inviteId} {
+        allow get: if isValidId(companyId) && isValidId(inviteId) && (
+          isCompanyDg(companyId) ||
+          (isSignedIn() && existing().email == request.auth.token.email)
+        );
+        allow list: if isSignedIn() && (
+          (hasUserProfile() && getUserProfile().companyId == companyId && getUserProfile().role == 'dg') ||
+          resource.data.email == request.auth.token.email
+        );
+
+        allow create: if isValidId(companyId) &&
+          isValidId(inviteId) &&
+          isCompanyDg(companyId) &&
+          isValidInvite(incoming()) &&
+          incoming().companyId == companyId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().status == 'pending' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId) &&
+          isValidId(inviteId) &&
+          isValidInvite(incoming()) &&
+          incoming().companyId == existing().companyId &&
+          incoming().email == existing().email &&
+          incoming().role == existing().role &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (isCompanyDg(companyId) && incoming().diff(existing()).affectedKeys().hasOnly(['assignedProjectIds', 'displayName', 'status', 'updatedAt'])) ||
+            (isSignedIn() && existing().email == request.auth.token.email && existing().status == 'pending' && incoming().status == 'accepted' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(companyId) && isValidId(inviteId) && isCompanyDg(companyId);
+      }
+
+      // === Subcollection: /companies/{companyId}/projects/{projectId} ===
+      match /projects/{projectId} {
+        allow get: if isValidId(companyId) && isValidId(projectId) && isAssignedToProject(companyId, projectId);
+        allow list: if isSignedIn() && hasUserProfile() &&
+          getUserProfile().companyId == companyId &&
+          (getUserProfile().role == 'dg' ||
+           resource.data.assignedChefEmail == request.auth.token.email);
+
+        allow create: if isValidId(companyId) &&
+          isValidId(projectId) &&
+          isCompanyDg(companyId) &&
+          isValidProject(incoming()) &&
+          incoming().companyId == companyId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isValidId(companyId) &&
+          isValidId(projectId) &&
+          isCompanyDg(companyId) &&
+          isValidProject(incoming()) &&
+          incoming().companyId == existing().companyId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'code', 'name', 'contractRef', 'clientId', 'location',
+            'workType', 'description', 'contractAmount', 'initialBudget',
+            'startDate', 'endDate', 'status', 'assignedChefId', 'assignedChefEmail', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(companyId) && isValidId(projectId) && isCompanyDg(companyId);
+      }
+
+      // === Subcollection: /companies/{companyId}/records/{recordId} ===
+      match /records/{recordId} {
+        allow get: if isValidId(companyId) && isValidId(recordId) && isCompanyMember(companyId) && (
+          isCompanyDg(companyId) ||
+          (('projectId' in existing()) && existing().projectId != '' && isAssignedToProject(companyId, existing().projectId))
+        );
+        allow list: if isSignedIn() && hasUserProfile() &&
+          getUserProfile().companyId == companyId &&
+          (getUserProfile().role == 'dg' ||
+           resource.data.projectId in getUserProfile().assignedProjectIds);
+
+        allow create: if isValidId(companyId) &&
+          isValidId(recordId) &&
+          isCompanyMember(companyId) &&
+          isValidBusinessRecord(incoming()) &&
+          incoming().companyId == companyId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (
+            isCompanyDg(companyId) ||
+            (
+              incoming().kind in ['expense', 'stock_movement', 'timesheet', 'daily_log', 'incident', 'inspection', 'document', 'message', 'plan', 'metre', 'report', 'task', 'purchase_request'] &&
+              ('projectId' in incoming()) &&
+              incoming().projectId != '' &&
+              isAssignedToProject(companyId, incoming().projectId)
+            )
+          );
+
+        allow update: if isValidId(companyId) &&
+          isValidId(recordId) &&
+          isCompanyMember(companyId) &&
+          isValidBusinessRecord(incoming()) &&
+          existing().kind != 'audit_log' &&
+          incoming().companyId == existing().companyId &&
+          incoming().kind == existing().kind &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isCompanyDg(companyId) ||
+            (
+              existing().status != 'validee' &&
+              existing().status != 'valide' &&
+              existing().status != 'archive' &&
+              ('projectId' in existing()) &&
+              incoming().projectId == existing().projectId &&
+              isAssignedToProject(companyId, existing().projectId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['code', 'status', 'payload', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(companyId) &&
+          isValidId(recordId) &&
+          isCompanyDg(companyId) &&
+          existing().kind != 'audit_log';
+      }
+    }
+  }
+}

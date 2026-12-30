@@ -1,0 +1,6 @@
+{
+  "name": "CHANTIER360 AI",
+  "description": "Plateforme intelligente BTP de dessin de plans 2D, métré automatique, déboursé sec, DQE, gestion d'entreprise et suivi de chantiers adaptée au marché béninois et africain.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
