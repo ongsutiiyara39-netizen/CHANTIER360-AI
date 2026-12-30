@@ -321,7 +321,7 @@ service cloud.firestore {
           (
             isCompanyDg(companyId) ||
             (
-              incoming().kind in ['expense', 'stock_movement', 'timesheet', 'daily_log', 'incident', 'inspection', 'document', 'message', 'plan', 'metre', 'report', 'task', 'purchase_request'] &&
+              incoming().kind in ['expense', 'stock_movement', 'timesheet', 'daily_log', 'incident', 'inspection', 'document', 'message', 'plan', 'metre', 'report', 'task', 'purchase_request', 'delivery', 'cash_entry', 'equipment'] &&
               ('projectId' in incoming()) &&
               incoming().projectId != '' &&
               isAssignedToProject(companyId, incoming().projectId)

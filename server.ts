@@ -166,6 +166,52 @@ Rappelle obligatoirement à la fin qu'une photographie ne certifie jamais la ré
   }
 });
 
+const comparePhotosSchema = z.object({
+  beforeBase64: z.string().min(10).max(10_000_000),
+  beforeMime: z.enum(['image/jpeg', 'image/png', 'image/webp']),
+  afterBase64: z.string().min(10).max(10_000_000),
+  afterMime: z.enum(['image/jpeg', 'image/png', 'image/webp']),
+  beforeDate: z.string().max(40).optional(),
+  afterDate: z.string().max(40).optional(),
+  projectContext: z.string().max(1000).optional(),
+});
+
+app.post('/api/ai/compare-photos', async (req, res) => {
+  const client = ensureAi(res);
+  if (!client) return;
+  const parsed = comparePhotosSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Images invalides ou trop volumineuses.' });
+  }
+  try {
+    const cleanBefore = parsed.data.beforeBase64.replace(/^data:image\/[a-z]+;base64,/, '');
+    const cleanAfter = parsed.data.afterBase64.replace(/^data:image\/[a-z]+;base64,/, '');
+    const interaction = await client.interactions.create({
+      model: MODEL,
+      system_instruction: `Tu es ingénieur d'inspection BTP effectuant une comparaison temporelle AVANT / APRÈS entre deux photographies d'un même chantier pour CHANTIER360 AI.
+Structure ta réponse en français :
+1. Changements visuels constatés (éléments ajoutés, élevés, terminés ou modifiés)
+2. État apparent des matériaux, de l'organisation et de la sécurité (EPI, stockage)
+3. Estimation indicative de progression visuelle (en précisant qu'elle DOIT être confirmée par métré réel du chef chantier)
+4. Points de contrôle qualité recommandés
+Rappelle obligatoirement à la fin qu'une comparaison photo ne certifie jamais la résistance structurelle, la qualité interne du béton, le ferraillage caché ni la conformité réglementaire.`,
+      input: [
+        { type: 'text', text: `Photo AVANT (${parsed.data.beforeDate || 'date non précisée'}) :` },
+        { type: 'image', mime_type: parsed.data.beforeMime, data: cleanBefore },
+        { type: 'text', text: `Photo APRÈS (${parsed.data.afterDate || 'date non précisée'}) :` },
+        { type: 'image', mime_type: parsed.data.afterMime, data: cleanAfter },
+        { type: 'text', text: `Contexte chantier : ${parsed.data.projectContext || 'Non précisé'}. Compare l'avancement visuel entre ces deux prises de vue.` },
+      ],
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+    return res.json({ comparison: interaction.output_text || '' });
+  } catch (err) {
+    console.error('AI compare-photos error:', err);
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur comparaison photo.' });
+  }
+});
+
 app.post('/api/ai/analyze-plan', async (req, res) => {
   const client = ensureAi(res);
   if (!client) return;

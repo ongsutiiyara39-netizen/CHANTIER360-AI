@@ -1,10 +1,13 @@
 import React, { useMemo } from 'react';
 import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend
+  BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend
 } from 'recharts';
 import { AlertTriangle, ArrowRight } from 'lucide-react';
 import type { BusinessRecord, Project } from '../../types/domain';
-import { computeFinancialSummary, formatFcfa, runCoherenceChecks } from '../../engines/calculations';
+import {
+  computeFinancialSummary, computeMaterialStockAndPmp,
+  computeWeightedProjectProgress, formatFcfa, runCoherenceChecks
+} from '../../engines/calculations';
 
 interface DashboardProps {
   projects: Project[];
@@ -26,20 +29,33 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
   const fin = useMemo(() => computeFinancialSummary(records, projects), [records, projects]);
   const issues = useMemo(() => runCoherenceChecks(records, projects), [records, projects]);
 
+  const stockRows = useMemo(
+    () =>
+      computeMaterialStockAndPmp(
+        records.filter((r) => r.kind === 'material'),
+        records.filter((r) => r.kind === 'delivery'),
+        records.filter((r) => r.kind === 'stock_movement')
+      ),
+    [records]
+  );
+
   const counts = useMemo(
     () => ({
       total: projects.length,
       enCours: projects.filter((p) => p.status === 'en_cours').length,
       enRetard: projects.filter((p) => p.status === 'en_retard').length,
       termines: projects.filter((p) => p.status === 'termine').length,
+      enAttente: projects.filter((p) => p.status === 'en_attente').length,
       ouvriers: records.filter((r) => r.kind === 'employee').length,
       tachesRetard: records.filter((r) => {
         if (r.kind !== 'task') return false;
         const end = String(r.payload.endDate || '');
         return end && end < new Date().toISOString().slice(0, 10) && Number(r.payload.progress || 0) < 100;
       }).length,
+      stocksAlerte: stockRows.filter((s) => s.status !== 'ok').length,
+      daAttente: records.filter((r) => r.kind === 'purchase_request' && r.status === 'en_attente').length,
     }),
-    [projects, records]
+    [projects, records, stockRows]
   );
 
   const financialChart = useMemo(
@@ -53,9 +69,28 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
     [fin]
   );
 
+  const monthlySeries = useMemo(() => {
+    const map = new Map<string, { month: string; depenses: number; recettes: number }>();
+    for (const e of records.filter((r) => r.kind === 'expense' && r.status !== 'refuse')) {
+      const m = String(e.payload.date || '').slice(0, 7);
+      if (!m) continue;
+      const cur = map.get(m) || { month: m, depenses: 0, recettes: 0 };
+      cur.depenses += Number(e.payload.amount || 0);
+      map.set(m, cur);
+    }
+    for (const rev of records.filter((r) => r.kind === 'revenue' && r.status !== 'annule')) {
+      const m = String(rev.payload.date || '').slice(0, 7);
+      if (!m) continue;
+      const cur = map.get(m) || { month: m, depenses: 0, recettes: 0 };
+      cur.recettes += Number(rev.payload.amount || 0);
+      map.set(m, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => a.month.localeCompare(b.month)).slice(-8);
+  }, [records]);
+
   const categoryChart = useMemo(() => {
     const map = new Map<string, number>();
-    for (const r of records.filter((x) => x.kind === 'expense')) {
+    for (const r of records.filter((x) => x.kind === 'expense' && x.status !== 'refuse')) {
       const cat = String(r.payload.category || 'Divers');
       map.set(cat, (map.get(cat) || 0) + Number(r.payload.amount || 0));
     }
@@ -67,14 +102,25 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
 
   const projectProgress = useMemo(() => {
     return projects.slice(0, 6).map((p) => {
-      const tasks = records.filter((r) => r.kind === 'task' && r.projectId === p.id);
-      const avg = tasks.length > 0 ? Math.round(tasks.reduce((s, t) => s + Number(t.payload.progress || 0), 0) / tasks.length) : 0;
+      const weighted = computeWeightedProjectProgress(p.id, records);
       const paid = records
         .filter((r) => r.kind === 'expense' && r.projectId === p.id && (r.status === 'paye' || r.status === 'valide'))
         .reduce((s, e) => s + Number(e.payload.amount || 0), 0);
-      return { name: p.name.slice(0, 22), physique: avg, financier: p.initialBudget > 0 ? Math.round((paid / p.initialBudget) * 100) : 0 };
+      return {
+        name: p.name.slice(0, 20),
+        physique: weighted.progressPct,
+        financier: p.initialBudget > 0 ? Math.min(100, Math.round((paid / p.initialBudget) * 100)) : 0,
+      };
     });
   }, [projects, records]);
+
+  const materialChart = useMemo(() => {
+    return stockRows
+      .slice()
+      .sort((a, b) => b.validatedOut - a.validatedOut)
+      .slice(0, 6)
+      .map((s) => ({ name: s.name.slice(0, 18), dispo: s.available, sorties: s.validatedOut }));
+  }, [stockRows]);
 
   return (
     <div className="space-y-5">
@@ -96,9 +142,9 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
         )}
       </div>
 
-      {/* KPI Cards */}
+      {/* KPI Cards Row 1 (§3.1) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <KpiCard label="Chantiers actifs" value={`${counts.enCours} / ${counts.total}`} sub={`${counts.enRetard} en retard · ${counts.termines} terminé(s)`} />
+        <KpiCard label="Chantiers actifs" value={`${counts.enCours} / ${counts.total}`} sub={`${counts.enRetard} en retard · ${counts.termines} terminé(s) · ${counts.enAttente} en attente`} />
         <KpiCard label="Budget prévisionnel" value={formatFcfa(fin.totalBudget)} sub={`Marchés : ${formatFcfa(fin.totalContract)}`} />
         <KpiCard label="Engagé / Payé" value={formatFcfa(fin.engaged)} sub={`Payé : ${formatFcfa(fin.paid)} · Constaté : ${formatFcfa(fin.constate)}`} />
         <KpiCard
@@ -109,11 +155,19 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
         />
       </div>
 
-      {/* Charts */}
+      {/* KPI Strip Row 2 */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <KpiCard label="Ouvriers enregistrés" value={String(counts.ouvriers)} sub="Sans compte requis (§2.3)" />
+        <KpiCard label="Tâches en retard" value={String(counts.tachesRetard)} sub="Échéance dépassée < 100%" accent={counts.tachesRetard > 0 ? 'red' : undefined} />
+        <KpiCard label="Alertes stock" value={String(counts.stocksAlerte)} sub={`${stockRows.length} matériau(x) suivis au PMP`} accent={counts.stocksAlerte > 0 ? 'orange' : undefined} />
+        <KpiCard label="Demandes d’achat (DA)" value={String(counts.daAttente)} sub="En attente de validation DG" />
+      </div>
+
+      {/* Charts (§3.2) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-sm font-semibold text-[#0F2137] mb-3">Pilotage financier (anti-double comptage)</div>
-          <div className="h-[240px]">
+          <div className="text-sm font-semibold text-[#0F2137] mb-3">Budget vs Engagé, Payé, Constaté & Recettes</div>
+          <div className="h-[230px]">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={financialChart}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
@@ -128,18 +182,20 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
           <div className="text-sm font-semibold text-[#0F2137] mb-3">
-            {categoryChart.length > 0 ? 'Répartition des dépenses par catégorie' : 'Avancement physique vs financier (%)'}
+            {monthlySeries.length > 0 ? 'Évolution mensuelle : dépenses vs recettes' : 'Avancement physique pondéré vs financier (%)'}
           </div>
-          <div className="h-[240px]">
-            {categoryChart.length > 0 ? (
+          <div className="h-[230px]">
+            {monthlySeries.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={categoryChart} layout="vertical">
+                <LineChart data={monthlySeries}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                  <XAxis type="number" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
-                  <YAxis type="category" dataKey="name" width={110} tick={{ fontSize: 11, fill: '#334155' }} />
+                  <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#475569' }} />
+                  <YAxis tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
                   <Tooltip formatter={(val) => formatFcfa(Number(val))} />
-                  <Bar dataKey="total" fill="#EA580C" radius={[0, 3, 3, 0]} />
-                </BarChart>
+                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Line type="monotone" dataKey="recettes" name="Recettes" stroke="#0F2137" strokeWidth={2} />
+                  <Line type="monotone" dataKey="depenses" name="Dépenses" stroke="#EA580C" strokeWidth={2} />
+                </LineChart>
               </ResponsiveContainer>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
@@ -156,9 +212,51 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
             )}
           </div>
         </div>
+
+        <div className="bg-white border border-slate-200 rounded-lg p-4">
+          <div className="text-sm font-semibold text-[#0F2137] mb-3">Répartition des dépenses par catégorie</div>
+          <div className="h-[220px]">
+            {categoryChart.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={categoryChart} layout="vertical">
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                  <XAxis type="number" tick={{ fontSize: 10, fill: '#64748B' }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
+                  <YAxis type="category" dataKey="name" width={110} tick={{ fontSize: 11, fill: '#334155' }} />
+                  <Tooltip formatter={(val) => formatFcfa(Number(val))} />
+                  <Bar dataKey="total" fill="#EA580C" radius={[0, 3, 3, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs text-slate-500">Aucune dépense enregistrée.</div>
+            )}
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-lg p-4">
+          <div className="text-sm font-semibold text-[#0F2137] mb-3">
+            {materialChart.length > 0 ? 'Stock disponible & consommations matériaux' : 'Avancement physique vs financier'}
+          </div>
+          <div className="h-[220px]">
+            {materialChart.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={materialChart}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                  <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#475569' }} />
+                  <YAxis tick={{ fontSize: 10, fill: '#64748B' }} />
+                  <Tooltip />
+                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Bar dataKey="dispo" name="Disponible" fill="#0F2137" />
+                  <Bar dataKey="sorties" name="Sorties" fill="#EA580C" />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs text-slate-500">Aucun matériau enregistré.</div>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* Coherence Alerts */}
+      {/* Coherence Alerts (§3.3) */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
           <div className="text-sm font-semibold text-[#0F2137] flex items-center gap-2">
@@ -174,7 +272,7 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
               Aucune anomalie détectée dans les données enregistrées actuellement.
             </div>
           ) : (
-            issues.slice(0, 5).map((iss) => (
+            issues.slice(0, 6).map((iss) => (
               <div key={iss.id} className="px-4 py-3 flex items-center justify-between gap-3 text-xs">
                 <div className="min-w-0">
                   <div className="font-semibold text-[#0F2137]">
@@ -184,6 +282,7 @@ export const DashboardAndCharts: React.FC<DashboardProps> = ({
                     {iss.title}
                   </div>
                   <div className="text-slate-500 truncate">{iss.detail}</div>
+                  <div className="text-[11px] text-[#0F2137]/80 mt-0.5 truncate">Action recommandée : {iss.recommendedAction}</div>
                 </div>
                 <button
                   onClick={() => onNavigate(iss.targetRoute)}
@@ -209,3 +308,4 @@ const KpiCard: React.FC<{ label: string; value: string; sub: string; accent?: 'o
     <div className="text-[11px] text-slate-500 mt-1 truncate">{sub}</div>
   </div>
 );
+

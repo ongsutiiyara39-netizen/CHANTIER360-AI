@@ -13,7 +13,7 @@ import {
 } from './data/beninCatalog';
 import { extractMetreFromPlan } from './engines/cadGeometry';
 import { syncMetreToWorkItems } from './engines/calculations';
-import { PublicWorkspace } from './components/public/PublicWorkspace';
+import { LandingPage } from './components/landing/LandingPage';
 import { ProWorkspace } from './components/pro/ProWorkspace';
 
 const PUBLIC_STORAGE_KEY = 'chantier360_public_study_v1';
@@ -291,17 +291,17 @@ export default function App() {
     }
   };
 
-  const writeAudit = async (action: string, code = 'AUD') => {
+  const writeAudit = async (action: string, code = 'AUD', projectId = '') => {
     if (!user || !profile) return;
     const aid = `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     try {
       await setDoc(doc(db, 'companies', profile.companyId, 'records', aid), {
         companyId: profile.companyId,
-        projectId: '',
+        projectId,
         kind: 'audit_log',
         code,
         status: 'valide',
-        payload: { action, date: new Date().toLocaleString('fr-FR'), actor: profile.email },
+        payload: { action, projectId, date: new Date().toLocaleString('fr-FR'), actor: profile.email },
         createdBy: user.uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -487,13 +487,9 @@ export default function App() {
   return (
     <ErrorBoundary>
       {mode === 'public' ? (
-        <PublicWorkspace
-          study={publicStudy}
-          onUpdateStudy={setPublicStudy}
-          onResetStudy={() => setPublicStudy(createDefaultPublicStudy())}
-          onEnterPro={() => setMode('pro')}
+        <LandingPage
           isAuthenticated={Boolean(user && profile && company)}
-          onTransferToPro={profile ? handleTransferPublicToPro : undefined}
+          onEnterPro={() => setMode('pro')}
         />
       ) : !authReady ? (
         <div className="min-h-screen flex items-center justify-center bg-[#F4F6F9] text-sm text-slate-600">
@@ -520,7 +516,7 @@ export default function App() {
               {authBusy ? 'Connexion...' : 'Continuer avec Google'}
             </button>
             <button onClick={() => setMode('public')} className="text-xs text-[#EA580C] font-medium hover:underline">
-              ← Retourner à l’espace public (devis & plan 2D sans compte)
+              ← Retourner à la page d’accueil
             </button>
           </div>
         </div>
@@ -566,7 +562,6 @@ export default function App() {
           invites={invites}
           projects={projects}
           records={records}
-          publicStudy={publicStudy}
           onUpdateCompany={handleUpdateCompany}
           onCreateProject={handleCreateProject}
           onUpdateProject={handleUpdateProject}
@@ -576,6 +571,7 @@ export default function App() {
           onCreateRecord={handleCreateRecord}
           onUpdateRecord={handleUpdateRecord}
           onDeleteRecord={handleDeleteRecord}
+          onWriteAudit={writeAudit}
           onLoadDemo={handleLoadDemo}
           onSignOut={async () => {
             await signOut(auth);

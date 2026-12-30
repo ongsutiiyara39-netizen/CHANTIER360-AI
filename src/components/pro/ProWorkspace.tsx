@@ -1,26 +1,32 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard, Building2, HardHat, Users, Truck, UserCheck, Wallet,
-  Package, CalendarRange, Compass, Layers, Calculator, FileSpreadsheet,
+  Package, CalendarRange, Layers, Calculator, FileSpreadsheet,
   ShoppingCart, PackageCheck, ArrowDownToLine, Banknote, Clock, ClipboardList,
   TrendingUp, FileCheck2, FileText, AlertTriangle, FolderOpen, ShieldCheck,
-  Sparkles, Settings, Search, Menu, X, LogOut, ArrowLeft, Plus, Trash2
+  Sparkles, Settings, Search, Menu, X, LogOut, ArrowLeft, Plus, Trash2,
+  Wrench, MessageSquare, Bell, Upload, Briefcase, ClipboardCheck
 } from 'lucide-react';
 import type {
   BusinessRecord, CadPlan, Company, Invite, MaterialRef, MetreLine, Project,
-  PublicStudySession, RecordKind, UserProfile, WorkItemStudy
+  RecordKind, UnitType, UserProfile, WorkItemStudy
 } from '../../types/domain';
 import {
   DEFAULT_MATERIALS, DEFAULT_WORK_ITEMS, DOC_TYPES, EXPENSE_CATEGORIES,
   LOTS_REFERENCE, PAYMENT_METHODS, WEATHER_OPTIONS, createStarterPublicPlan
 } from '../../data/beninCatalog';
-import { computeFinancialSummary, formatFcfa, runCoherenceChecks } from '../../engines/calculations';
-import { exportTextReportToPdf } from '../../engines/exports';
-import { extractMetreFromPlan } from '../../engines/cadGeometry';
+import {
+  computeFinancialSummary, computeMaterialStockAndPmp, computePurchaseOrderBalances,
+  computeWorkerRemuneration, formatFcfa, formatNum, runCoherenceChecks
+} from '../../engines/calculations';
+import { exportSituationsToPdf, exportTextReportToPdf } from '../../engines/exports';
 import { DashboardAndCharts } from './DashboardAndCharts';
 import { GenericCrudModule } from './GenericCrudModule';
 import { PlanningGantt } from './PlanningGantt';
-import { CadEditor } from '../cad/CadEditor';
+import { StockPmpView } from './StockPmpView';
+import { ExcelImportWizard } from './ExcelImportWizard';
+import { MessagingPanel } from './MessagingPanel';
+import { ProjectDetailView } from './ProjectDetailView';
 import { StudyWorkspace } from '../studies/StudyWorkspace';
 import { CivilCalculator } from '../tools/CivilCalculator';
 import { AiAssistantPanel } from '../ai/AiAssistantPanel';
@@ -31,7 +37,6 @@ interface ProWorkspaceProps {
   invites: Invite[];
   projects: Project[];
   records: BusinessRecord[];
-  publicStudy?: PublicStudySession;
   onUpdateCompany: (patch: Partial<Company>) => Promise<void>;
   onCreateProject: (data: Omit<Project, 'id' | 'companyId' | 'createdBy'>) => Promise<string>;
   onUpdateProject: (id: string, patch: Partial<Project>) => Promise<void>;
@@ -41,6 +46,7 @@ interface ProWorkspaceProps {
   onCreateRecord: (input: { kind: RecordKind; projectId: string; code: string; status: string; payload: Record<string, unknown>; isDemo?: boolean }) => Promise<void>;
   onUpdateRecord: (rec: BusinessRecord, patch: { code?: string; status?: string; payload?: Record<string, unknown> }) => Promise<void>;
   onDeleteRecord: (rec: BusinessRecord) => Promise<void>;
+  onWriteAudit: (action: string, code?: string, projectId?: string) => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onBackToPublic: () => void;
@@ -60,10 +66,11 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'projects', label: 'Chantiers', group: 'Pilotage', icon: <HardHat className="w-4 h-4" /> },
   { id: 'clients', label: 'Clients', group: 'Pilotage', icon: <Users className="w-4 h-4" />, dgOnly: true },
   { id: 'suppliers', label: 'Fournisseurs', group: 'Pilotage', icon: <Truck className="w-4 h-4" />, dgOnly: true },
-  { id: 'personnel', label: 'Personnel', group: 'Pilotage', icon: <UserCheck className="w-4 h-4" /> },
+  { id: 'subcontractors', label: 'Sous-traitants (ST)', group: 'Pilotage', icon: <Briefcase className="w-4 h-4" />, dgOnly: true },
+  { id: 'personnel', label: 'Personnel & Paie', group: 'Pilotage', icon: <UserCheck className="w-4 h-4" /> },
+  { id: 'equipment', label: 'Matériel & Engins', group: 'Pilotage', icon: <Wrench className="w-4 h-4" /> },
 
-  { id: 'plan', label: 'Chantier360 Plan', group: 'Études & Devis', icon: <Compass className="w-4 h-4" /> },
-  { id: 'metres', label: 'Métrés', group: 'Études & Devis', icon: <Layers className="w-4 h-4" /> },
+  { id: 'metres', label: 'Métrés (11_METRE)', group: 'Études & Devis', icon: <Layers className="w-4 h-4" /> },
   { id: 'compositions', label: 'Compositions', group: 'Études & Devis', icon: <Layers className="w-4 h-4" />, dgOnly: true },
   { id: 'debourse', label: 'Déboursé sec', group: 'Études & Devis', icon: <Calculator className="w-4 h-4" />, dgOnly: true },
   { id: 'dqe', label: 'DQE / Devis', group: 'Études & Devis', icon: <FileSpreadsheet className="w-4 h-4" />, dgOnly: true },
@@ -72,25 +79,29 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'finances', label: 'Finances & Dépenses', group: 'Achats & Stocks', icon: <Wallet className="w-4 h-4" /> },
   { id: 'revenues', label: 'Recettes', group: 'Achats & Stocks', icon: <Banknote className="w-4 h-4" />, dgOnly: true },
   { id: 'cash', label: 'Caisse', group: 'Achats & Stocks', icon: <Banknote className="w-4 h-4" /> },
-  { id: 'materials', label: 'Matériaux & stocks', group: 'Achats & Stocks', icon: <Package className="w-4 h-4" /> },
-  { id: 'purchase_orders', label: 'Bons de commande', group: 'Achats & Stocks', icon: <ShoppingCart className="w-4 h-4" />, dgOnly: true },
-  { id: 'deliveries', label: 'Approvisionnements', group: 'Achats & Stocks', icon: <PackageCheck className="w-4 h-4" /> },
-  { id: 'stock_out', label: 'Sorties de stock', group: 'Achats & Stocks', icon: <ArrowDownToLine className="w-4 h-4" /> },
+  { id: 'materials', label: 'Matériaux & Stock PMP', group: 'Achats & Stocks', icon: <Package className="w-4 h-4" /> },
+  { id: 'purchase_requests', label: 'Demandes d’achat (DA)', group: 'Achats & Stocks', icon: <ClipboardCheck className="w-4 h-4" /> },
+  { id: 'purchase_orders', label: 'Bons de commande (BC)', group: 'Achats & Stocks', icon: <ShoppingCart className="w-4 h-4" />, dgOnly: true },
+  { id: 'deliveries', label: 'Livraisons (LIV)', group: 'Achats & Stocks', icon: <PackageCheck className="w-4 h-4" /> },
+  { id: 'stock_out', label: 'Mouvements de stock', group: 'Achats & Stocks', icon: <ArrowDownToLine className="w-4 h-4" /> },
 
   { id: 'planning', label: 'Planning & Gantt', group: 'Exécution', icon: <CalendarRange className="w-4 h-4" /> },
   { id: 'timesheets', label: 'Pointages', group: 'Exécution', icon: <Clock className="w-4 h-4" /> },
   { id: 'daily_logs', label: 'Suivi journalier', group: 'Exécution', icon: <ClipboardList className="w-4 h-4" /> },
   { id: 'progress', label: 'Avancement travaux', group: 'Exécution', icon: <TrendingUp className="w-4 h-4" /> },
-  { id: 'situations', label: 'Situations', group: 'Exécution', icon: <FileCheck2 className="w-4 h-4" />, dgOnly: true },
+  { id: 'situations', label: 'Situations & Attachements', group: 'Exécution', icon: <FileCheck2 className="w-4 h-4" />, dgOnly: true },
 
-  { id: 'reports_daily', label: 'Rapports journaliers', group: 'Rapports & Contrôles', icon: <FileText className="w-4 h-4" /> },
-  { id: 'reports_weekly', label: 'Rapports hebdo.', group: 'Rapports & Contrôles', icon: <FileText className="w-4 h-4" /> },
-  { id: 'reports_monthly', label: 'Rapports mensuels', group: 'Rapports & Contrôles', icon: <FileText className="w-4 h-4" />, dgOnly: true },
-  { id: 'incidents', label: 'Incidents & Actions', group: 'Rapports & Contrôles', icon: <AlertTriangle className="w-4 h-4" /> },
-  { id: 'documents', label: 'Documents & Photos', group: 'Rapports & Contrôles', icon: <FolderOpen className="w-4 h-4" /> },
-  { id: 'controls', label: 'Contrôles cohérence', group: 'Rapports & Contrôles', icon: <ShieldCheck className="w-4 h-4" /> },
-  { id: 'ai', label: 'Assistant IA', group: 'Rapports & Contrôles', icon: <Sparkles className="w-4 h-4" /> },
-  { id: 'settings', label: 'Paramètres & Audit', group: 'Rapports & Contrôles', icon: <Settings className="w-4 h-4" />, dgOnly: true },
+  { id: 'quality', label: 'Qualité & Sécurité', group: 'QHSE & Pilotage', icon: <ShieldCheck className="w-4 h-4" /> },
+  { id: 'incidents', label: 'Événements & Incidents', group: 'QHSE & Pilotage', icon: <AlertTriangle className="w-4 h-4" /> },
+  { id: 'reports_daily', label: 'Rapports journaliers', group: 'QHSE & Pilotage', icon: <FileText className="w-4 h-4" /> },
+  { id: 'reports_weekly', label: 'Rapports hebdo.', group: 'QHSE & Pilotage', icon: <FileText className="w-4 h-4" /> },
+  { id: 'reports_monthly', label: 'Rapports mensuels', group: 'QHSE & Pilotage', icon: <FileText className="w-4 h-4" />, dgOnly: true },
+  { id: 'documents', label: 'Documents & Photos', group: 'QHSE & Pilotage', icon: <FolderOpen className="w-4 h-4" /> },
+  { id: 'messaging', label: 'Messagerie chantier', group: 'QHSE & Pilotage', icon: <MessageSquare className="w-4 h-4" /> },
+  { id: 'controls', label: 'Contrôles (32_CONTROLES)', group: 'QHSE & Pilotage', icon: <ShieldCheck className="w-4 h-4" /> },
+  { id: 'ai', label: 'Assistant IA', group: 'QHSE & Pilotage', icon: <Sparkles className="w-4 h-4" /> },
+  { id: 'excel_import', label: 'Import Excel (.xlsx)', group: 'QHSE & Pilotage', icon: <Upload className="w-4 h-4" />, dgOnly: true },
+  { id: 'settings', label: 'Paramètres & Audit', group: 'QHSE & Pilotage', icon: <Settings className="w-4 h-4" />, dgOnly: true },
 ];
 
 export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
@@ -108,15 +119,18 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
   onCreateRecord,
   onUpdateRecord,
   onDeleteRecord,
+  onWriteAudit,
   onLoadDemo,
   onSignOut,
   onBackToPublic,
 }) => {
   const isDg = profile.role === 'dg';
   const [moduleId, setModuleId] = useState<string>('dashboard');
+  const [detailProjectId, setDetailProjectId] = useState<string | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<string>(isDg ? 'all' : projects[0]?.id || 'all');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
+  const [showNotifs, setShowNotifs] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
 
   // Project creation state
@@ -126,6 +140,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
   const [newProjContract, setNewProjContract] = useState(0);
   const [newProjBudget, setNewProjBudget] = useState(0);
   const [newProjChefEmail, setNewProjChefEmail] = useState('');
+  const [newProjEndDate, setNewProjEndDate] = useState('');
 
   // Company edit & Invite chef state
   const [compDraft, setCompDraft] = useState(company);
@@ -138,11 +153,112 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
   const [repLoading, setRepLoading] = useState(false);
   const [repText, setRepText] = useState('');
 
-  // Integrated CAD plan state (synced with active project or in-memory editable before save)
-  const [cadPlan, setCadPlan] = useState<CadPlan>(() => createStarterPublicPlan());
+  // Studies persisted in Firestore (kind: 'work_item' | 'metre' | 'material')
+  const [dummyPlan] = useState<CadPlan>(() => createStarterPublicPlan());
   const [studyMetres, setStudyMetres] = useState<MetreLine[]>([]);
   const [studyItems, setStudyItems] = useState<WorkItemStudy[]>(DEFAULT_WORK_ITEMS);
   const [studyMats, setStudyMats] = useState<MaterialRef[]>(DEFAULT_MATERIALS);
+  const [studySaving, setStudySaving] = useState(false);
+  const [studySavedMsg, setStudySavedMsg] = useState('');
+
+  // Hydrate study editor from Firestore when switching activeProjectId
+  useEffect(() => {
+    const pid = activeProjectId === 'all' ? '' : activeProjectId;
+    const dbMats = records.filter((r) => r.kind === 'material');
+    if (dbMats.length > 0) {
+      setStudyMats(
+        dbMats.map((m) => ({
+          id: m.id,
+          code: m.code,
+          name: String(m.payload.name || m.code),
+          category: String(m.payload.category || 'Général'),
+          unit: String(m.payload.unit || 'u'),
+          unitPrice: Number(m.payload.unitPrice || 0),
+          wastePct: Number(m.payload.wastePct || 5),
+          minStock: Number(m.payload.minStock || 0),
+          initialStock: Number(m.payload.initialStock || 0),
+          priceDate: String(m.payload.priceDate || new Date().toISOString().slice(0, 10)),
+        }))
+      );
+    }
+    const dbWorkItems = records.filter((r) => r.kind === 'work_item' && (!pid || r.projectId === pid));
+    if (dbWorkItems.length > 0) {
+      setStudyItems(
+        dbWorkItems.map((w) => ({
+          id: w.id,
+          code: w.code,
+          lot: String(w.payload.lot || LOTS_REFERENCE[0]),
+          designation: String(w.payload.designation || w.code),
+          unit: (String(w.payload.unit || 'u') as UnitType),
+          qty: Number(w.payload.qty || 0),
+          materials: Array.isArray(w.payload.materials) ? (w.payload.materials as WorkItemStudy['materials']) : [],
+          laborCostPerUnit: Number(w.payload.laborCostPerUnit || 0),
+          equipmentCostPerUnit: Number(w.payload.equipmentCostPerUnit || 0),
+          subcontractCostPerUnit: Number(w.payload.subcontractCostPerUnit || 0),
+          transportCostPerUnit: Number(w.payload.transportCostPerUnit || 0),
+          otherDirectPerUnit: Number(w.payload.otherDirectPerUnit || 0),
+          siteOverheadPct: Number(w.payload.siteOverheadPct ?? 8),
+          generalOverheadPct: Number(w.payload.generalOverheadPct ?? 6),
+          marginPct: Number(w.payload.marginPct ?? 12),
+          useManualPrice: Boolean(w.payload.useManualPrice),
+          manualUnitPrice: w.payload.manualUnitPrice !== undefined ? Number(w.payload.manualUnitPrice) : undefined,
+        }))
+      );
+    }
+    const dbMetres = records.filter((r) => r.kind === 'metre' && (!pid || r.projectId === pid));
+    if (dbMetres.length > 0) {
+      setStudyMetres(dbMetres.map((m) => ({ id: m.id, ...(m.payload as unknown as Omit<MetreLine, 'id'>) })));
+    }
+  }, [activeProjectId, records]);
+
+  const handleSaveStudyToFirestore = async () => {
+    const pid = activeProjectId === 'all' ? projects[0]?.id || '' : activeProjectId;
+    if (!pid) {
+      setStudySavedMsg('Créez ou sélectionnez d’abord un chantier.');
+      return;
+    }
+    setStudySaving(true);
+    setStudySavedMsg('');
+    try {
+      const existingWi = new Map(
+        records.filter((r) => r.kind === 'work_item' && r.projectId === pid).map((r) => [r.code, r])
+      );
+      for (const wi of studyItems) {
+        const materialCostUnit = wi.materials.reduce(
+          (s, m) => s + m.qtyPerUnit * (1 + (m.wastePct || 0) / 100) * m.unitPrice,
+          0
+        );
+        const debourseSecUnit = Math.round(
+          materialCostUnit + wi.laborCostPerUnit + wi.equipmentCostPerUnit +
+          wi.subcontractCostPerUnit + wi.transportCostPerUnit + wi.otherDirectPerUnit
+        );
+        const payload = { ...wi, debourseSecUnit };
+        const found = existingWi.get(wi.code);
+        if (found) {
+          await onUpdateRecord(found, { code: wi.code, payload });
+        } else {
+          await onCreateRecord({ kind: 'work_item', projectId: pid, code: wi.code, status: 'brouillon', payload });
+        }
+      }
+      const existingMetre = new Map(
+        records.filter((r) => r.kind === 'metre' && r.projectId === pid).map((r) => [r.code, r])
+      );
+      for (let i = 0; i < studyMetres.length; i++) {
+        const m = studyMetres[i];
+        const code = `MTR-${String(i + 1).padStart(3, '0')}`;
+        const found = existingMetre.get(code);
+        if (found) {
+          await onUpdateRecord(found, { code, payload: m as unknown as Record<string, unknown> });
+        } else {
+          await onCreateRecord({ kind: 'metre', projectId: pid, code, status: m.status, payload: m as unknown as Record<string, unknown> });
+        }
+      }
+      await onWriteAudit(`Sauvegarde étude technique (${studyItems.length} ouvrages, ${studyMetres.length} métrés)`, 'AUD-ETU', pid);
+      setStudySavedMsg('Étude sauvegardée dans Firestore.');
+    } finally {
+      setStudySaving(false);
+    }
+  };
 
   const visibleNav = useMemo(() => NAV_ITEMS.filter((n) => isDg || !n.dgOnly), [isDg]);
 
@@ -158,6 +274,8 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
     return byProject.filter((r) => `${r.code} ${r.kind} ${r.status} ${JSON.stringify(r.payload)}`.toLowerCase().includes(q));
   }, [records, activeProjectId, globalSearch]);
 
+  const ofKind = (k: RecordKind) => scopedRecords.filter((r) => r.kind === k);
+
   const fin = useMemo(
     () => computeFinancialSummary(scopedRecords, activeProjectId === 'all' ? scopedProjects : scopedProjects.filter((p) => p.id === activeProjectId)),
     [scopedRecords, scopedProjects, activeProjectId]
@@ -165,7 +283,20 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
 
   const coherenceIssues = useMemo(() => runCoherenceChecks(scopedRecords, scopedProjects), [scopedRecords, scopedProjects]);
 
-  const ofKind = (k: RecordKind) => scopedRecords.filter((r) => r.kind === k);
+  const poBalances = useMemo(
+    () => computePurchaseOrderBalances(ofKind('purchase_order'), ofKind('delivery')),
+    [scopedRecords]
+  );
+
+  const remunerationRows = useMemo(
+    () => computeWorkerRemuneration(ofKind('employee'), ofKind('timesheet'), ofKind('expense')),
+    [scopedRecords]
+  );
+
+  const stockPmpSummary = useMemo(
+    () => computeMaterialStockAndPmp(ofKind('material'), ofKind('delivery'), ofKind('stock_movement')),
+    [scopedRecords]
+  );
 
   const activeProjObj = scopedProjects.find((p) => p.id === activeProjectId);
 
@@ -190,13 +321,53 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
       assignedChefEmail: newProjChefEmail.trim(),
       status: 'en_cours',
       startDate: new Date().toISOString().slice(0, 10),
+      endDate: newProjEndDate,
     });
     setNewProjName('');
     setNewProjLocation('');
     setNewProjContract(0);
     setNewProjBudget(0);
     setNewProjChefEmail('');
+    setNewProjEndDate('');
     setShowProjectForm(false);
+  };
+
+  const handleReassignChef = async (projectId: string, newEmail: string, oldEmail: string) => {
+    await onUpdateProject(projectId, { assignedChefEmail: newEmail });
+    await onWriteAudit(
+      `Réaffectation chef chantier : ${oldEmail || 'Aucun'} → ${newEmail || 'Aucun'}`,
+      'AUD-CHEF',
+      projectId
+    );
+  };
+
+  // Automatic validated stock entry generation when a delivery (LIV) is validated (§39)
+  const handleDeliveryValidated = async (delivery: BusinessRecord) => {
+    if (delivery.payload.stockEntryGenerated) return;
+    const matCode = String(delivery.payload.materialCode || '');
+    const qty = Number(delivery.payload.qtyReceived || 0);
+    if (!matCode || qty <= 0) return;
+    const matRef = records.find((r) => r.kind === 'material' && r.code === matCode);
+    const unitPrice = Number(delivery.payload.unitPrice || matRef?.payload.unitPrice || 0);
+    await onCreateRecord({
+      kind: 'stock_movement',
+      projectId: delivery.projectId,
+      code: `STK-${delivery.code}`,
+      status: 'valide',
+      payload: {
+        date: String(delivery.payload.date || new Date().toISOString().slice(0, 10)),
+        type: 'entree',
+        materialCode: matCode,
+        qty,
+        unitPrice,
+        totalValue: Math.round(qty * unitPrice),
+        deliveryRef: delivery.code,
+        lot: `Réception ${delivery.payload.blNumber || delivery.code}`,
+      },
+    });
+    await onUpdateRecord(delivery, {
+      payload: { ...delivery.payload, stockEntryGenerated: true },
+    });
   };
 
   const handleGenerateAiReport = async (periodType: 'journalier' | 'hebdomadaire' | 'mensuel') => {
@@ -212,10 +383,12 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
           dateRange: new Date().toLocaleDateString('fr-FR'),
           data: {
             finances: fin,
+            stocksPmp: stockPmpSummary.slice(0, 20),
             dailyLogs: ofKind('daily_log').slice(0, 10),
             timesheets: ofKind('timesheet').slice(0, 15),
             expenses: ofKind('expense').slice(0, 15),
             incidents: ofKind('incident').slice(0, 10),
+            quality: ofKind('inspection').slice(0, 10),
             tasks: ofKind('task').slice(0, 15),
           },
         }),
@@ -248,6 +421,27 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
   };
 
   const renderMainContent = () => {
+    if (detailProjectId && moduleId === 'projects') {
+      const pObj = scopedProjects.find((p) => p.id === detailProjectId);
+      if (pObj) {
+        return (
+          <ProjectDetailView
+            project={pObj}
+            records={records}
+            isDg={isDg}
+            onBack={() => setDetailProjectId(null)}
+            onNavigate={(mod) => {
+              setActiveProjectId(pObj.id);
+              setDetailProjectId(null);
+              setModuleId(mod);
+            }}
+            onReassignChef={handleReassignChef}
+            onUpdateStatus={(pid, status) => onUpdateProject(pid, { status })}
+          />
+        );
+      }
+    }
+
     switch (moduleId) {
       case 'dashboard':
         return (
@@ -314,7 +508,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
 
             <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
               <div className="text-sm font-semibold text-[#0F2137]">Inviter / Affecter un Chef chantier (connexion Google)</div>
-              <p className="text-xs text-slate-600">Chaque chef chantier invité ne verra que les chantiers qui lui sont explicitement attribués. Les ouvriers s’enregistrent dans Personnel sans compte.</p>
+              <p className="text-xs text-slate-600">Chaque chef chantier invité ne verra que les chantiers qui lui sont attribués. Les ouvriers s’enregistrent dans Personnel sans compte.</p>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                 <input value={invName} onChange={(e) => setInvName(e.target.value)} placeholder="Nom complet" className="px-3 py-2 border border-slate-300 rounded" />
                 <input value={invEmail} onChange={(e) => setInvEmail(e.target.value)} placeholder="Adresse e-mail Google" type="email" className="px-3 py-2 border border-slate-300 rounded" />
@@ -376,7 +570,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-xl font-bold text-[#0F2137]">Chantiers</h2>
-                <p className="text-xs text-slate-600">Chaque chantier regroupe ses ouvrages, finances, stocks, journal et rapports.</p>
+                <p className="text-xs text-slate-600">Ouvrez la fiche détaillée d’un chantier pour suivre budget, avancement pondéré et historique chef chantier.</p>
               </div>
               {isDg && (
                 <button
@@ -395,9 +589,10 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                 <input value={newProjChefEmail} onChange={(e) => setNewProjChefEmail(e.target.value)} placeholder="E-mail chef chantier (optionnel)" className="px-3 py-2 border border-slate-300 rounded" />
                 <input type="number" value={newProjContract} onChange={(e) => setNewProjContract(Number(e.target.value))} placeholder="Montant marché (FCFA)" className="px-3 py-2 border border-slate-300 rounded font-mono" />
                 <input type="number" value={newProjBudget} onChange={(e) => setNewProjBudget(Number(e.target.value))} placeholder="Budget initial (FCFA)" className="px-3 py-2 border border-slate-300 rounded font-mono" />
-                <div className="flex gap-2">
-                  <button type="submit" className="flex-1 bg-[#0F2137] text-white font-semibold rounded">Créer</button>
-                  <button type="button" onClick={() => setShowProjectForm(false)} className="px-3 border border-slate-300 rounded">Annuler</button>
+                <input type="date" value={newProjEndDate} onChange={(e) => setNewProjEndDate(e.target.value)} className="px-3 py-2 border border-slate-300 rounded" title="Fin contractuelle" />
+                <div className="flex gap-2 md:col-span-3 justify-end">
+                  <button type="button" onClick={() => setShowProjectForm(false)} className="px-4 py-2 border border-slate-300 rounded">Annuler</button>
+                  <button type="submit" className="px-5 py-2 bg-[#0F2137] text-white font-semibold rounded">Créer le chantier</button>
                 </div>
               </form>
             )}
@@ -439,28 +634,16 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                       <button
                         onClick={() => {
                           setActiveProjectId(p.id);
-                          setModuleId('dashboard');
+                          setDetailProjectId(p.id);
                         }}
                         className="font-semibold text-[#EA580C] hover:underline"
                       >
-                        Ouvrir ce chantier →
+                        Ouvrir la fiche →
                       </button>
                       {isDg && (
-                        <div className="flex items-center gap-2">
-                          <select
-                            value={p.status}
-                            onChange={(e) => onUpdateProject(p.id, { status: e.target.value as Project['status'] })}
-                            className="text-[11px] border border-slate-200 rounded px-1 py-0.5"
-                          >
-                            <option value="en_attente">En attente</option>
-                            <option value="en_cours">En cours</option>
-                            <option value="en_retard">En retard</option>
-                            <option value="termine">Terminé</option>
-                          </select>
-                          <button onClick={() => onDeleteProject(p.id)} className="text-slate-400 hover:text-red-600">
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        <button onClick={() => onDeleteProject(p.id)} className="text-slate-400 hover:text-red-600">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       )}
                     </div>
                   </div>
@@ -473,7 +656,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
       case 'clients':
         return (
           <GenericCrudModule
-            title="Clients"
+            title="Clients (CLI)"
             subtitle="Maîtres d’ouvrage, contrats, montants des marchés et soldes à percevoir."
             kind="client" codePrefix="CLI" records={ofKind('client')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
             fields={[
@@ -497,8 +680,8 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
       case 'suppliers':
         return (
           <GenericCrudModule
-            title="Fournisseurs & Sous-traitants"
-            subtitle="Répertoire des fournisseurs de matériaux, engins et sous-traitants."
+            title="Fournisseurs (FOU)"
+            subtitle="Répertoire des fournisseurs de matériaux, engins et conditions commerciales."
             kind="supplier" codePrefix="FOU" records={ofKind('supplier')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
             fields={[
               { key: 'name', label: 'Identité / Raison sociale', type: 'text', required: true },
@@ -518,40 +701,116 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
           />
         );
 
-      case 'personnel':
+      case 'subcontractors':
         return (
           <GenericCrudModule
-            title="Personnel & Ouvriers"
-            subtitle="Gestion des ouvriers, artisans et équipes (sans compte de connexion requis)."
-            kind="employee" codePrefix="MO" records={ofKind('employee')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
+            title="Sous-traitants (ST)"
+            subtitle="Contrats par lot, retenue de garantie automatique, paiements et solde restant dû."
+            kind="subcontractor" codePrefix="ST" records={ofKind('subcontractor')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
             fields={[
-              { key: 'name', label: 'Nom et prénoms', type: 'text', required: true },
-              { key: 'trade', label: 'Métier / Qualification', type: 'text', required: true },
+              { key: 'company', label: 'Entreprise sous-traitante', type: 'text', required: true },
+              { key: 'lot', label: 'Lot concerné', type: 'select', options: LOTS_REFERENCE, required: true },
               { key: 'phone', label: 'Téléphone', type: 'text' },
-              { key: 'payType', label: 'Mode rémunération', type: 'select', options: ['Journalier', 'Mensuel', 'À la tâche'] },
-              { key: 'dailyRate', label: 'Tarif (FCFA)', type: 'number', required: true },
+              { key: 'contractAmount', label: 'Montant contrat (FCFA)', type: 'number', required: true },
+              { key: 'retentionPct', label: 'Retenue de garantie (%)', type: 'number' },
+              { key: 'paidAmount', label: 'Déjà payé (FCFA)', type: 'number' },
             ]}
             columns={[
-              { key: 'name', label: 'Nom' },
-              { key: 'trade', label: 'Métier' },
-              { key: 'payType', label: 'Mode' },
-              { key: 'dailyRate', label: 'Tarif', align: 'right', format: 'fcfa' },
+              { key: 'company', label: 'Entreprise' },
+              { key: 'lot', label: 'Lot' },
+              { key: 'contractAmount', label: 'Contrat', align: 'right', format: 'fcfa' },
+              { key: 'retentionAmount', label: 'Retenue', align: 'right', format: 'fcfa' },
+              { key: 'balanceDue', label: 'Reste dû', align: 'right', format: 'fcfa' },
             ]}
-            statusOptions={['actif', 'conge', 'inactif']}
+            statusOptions={['actif', 'termine', 'suspendu']}
             onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
           />
         );
 
-      case 'plan':
+      case 'personnel':
         return (
-          <CadEditor
-            plan={cadPlan}
-            onChange={setCadPlan}
-            title={activeProjObj?.name || company.name}
-            onExtractMetre={(p) => {
-              setStudyMetres(extractMetreFromPlan(p));
-              setModuleId('metres');
-            }}
+          <div className="space-y-5">
+            <GenericCrudModule
+              title="Personnel & Ouvriers (MO)"
+              subtitle="Ouvriers, artisans et équipes enregistrés sans compte de connexion requis."
+              kind="employee" codePrefix="MO" records={ofKind('employee')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
+              fields={[
+                { key: 'name', label: 'Nom et prénoms', type: 'text', required: true },
+                { key: 'trade', label: 'Métier / Qualification', type: 'text', required: true },
+                { key: 'phone', label: 'Téléphone', type: 'text' },
+                { key: 'payType', label: 'Mode rémunération', type: 'select', options: ['Journalier', 'Mensuel', 'À la tâche'] },
+                { key: 'dailyRate', label: 'Tarif (FCFA)', type: 'number', required: true },
+              ]}
+              columns={[
+                { key: 'name', label: 'Nom' },
+                { key: 'trade', label: 'Métier' },
+                { key: 'payType', label: 'Mode' },
+                { key: 'dailyRate', label: 'Tarif', align: 'right', format: 'fcfa' },
+              ]}
+              statusOptions={['actif', 'conge', 'inactif']}
+              onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
+            />
+
+            {remunerationRows.length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 text-sm font-bold text-[#0F2137]">
+                  État des rémunérations calculées (§6.3)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="px-3 py-2 text-left">Matricule</th>
+                        <th className="px-3 py-2 text-left">Ouvrier</th>
+                        <th className="px-3 py-2 text-right">Jours pointés</th>
+                        <th className="px-3 py-2 text-right">Salaire dû</th>
+                        <th className="px-3 py-2 text-right">Avances / Payé</th>
+                        <th className="px-3 py-2 text-right">Reste à payer</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {remunerationRows.map((r) => (
+                        <tr key={r.code}>
+                          <td className="px-3 py-2 font-mono text-[11px]">{r.code}</td>
+                          <td className="px-3 py-2 font-medium text-[#0F2137]">{r.name} · <span className="text-slate-500 font-normal">{r.trade}</span></td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums">{formatNum(r.daysWorked, 1)}</td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums">{formatFcfa(r.expectedAmount)}</td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums">{formatFcfa(r.advancesPaid)}</td>
+                          <td className={`px-3 py-2 text-right font-mono font-bold tabular-nums ${r.balanceDue > 0 ? 'text-[#EA580C]' : 'text-emerald-700'}`}>{formatFcfa(r.balanceDue)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+
+      case 'equipment':
+        return (
+          <GenericCrudModule
+            title="Matériel, Engins & Maintenance (ENG — §18)"
+            subtitle="Suivi des bétonnières, vibrateurs, groupes électrogènes, véhicules, carburant et entretiens."
+            kind="equipment" codePrefix="ENG" records={ofKind('equipment')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
+            fields={[
+              { key: 'name', label: 'Équipement / Engin', type: 'text', required: true },
+              { key: 'category', label: 'Type / Catégorie', type: 'select', options: ['Bétonnière', 'Vibreur / Aiguille', 'Groupe électrogène', 'Véhicule', 'Engin terrassement', 'Échafaudage', 'Topographie', 'Petit matériel'] },
+              { key: 'ownership', label: 'Propriété', type: 'select', options: ['Propriété', 'Location'] },
+              { key: 'dailyCost', label: 'Coût journalier (FCFA)', type: 'number' },
+              { key: 'fuelOrMaintCost', label: 'Coût carburant / entretien (FCFA)', type: 'number' },
+              { key: 'lastMaintenance', label: 'Dernière maintenance', type: 'date' },
+              { key: 'notes', label: 'Localisation / Observation', type: 'text' },
+            ]}
+            columns={[
+              { key: 'name', label: 'Équipement' },
+              { key: 'category', label: 'Catégorie' },
+              { key: 'ownership', label: 'Statut' },
+              { key: 'dailyCost', label: 'Coût / jour', align: 'right', format: 'fcfa' },
+              { key: 'fuelOrMaintCost', label: 'Entretien / Carb.', align: 'right', format: 'fcfa' },
+            ]}
+            statusOptions={['disponible', 'en_service', 'en_panne', 'maintenance']}
+            onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
           />
         );
 
@@ -560,20 +819,40 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
       case 'debourse':
       case 'dqe':
         return (
-          <StudyWorkspace
-            title={activeProjObj?.name || `Étude ${company.name}`}
-            clientLabel={company.name}
-            location={activeProjObj?.location || company.country}
-            tvaRate={company.defaultTvaRate}
-            plan={cadPlan}
-            materials={studyMats}
-            metreLines={studyMetres}
-            workItems={studyItems}
-            onChangeMetre={setStudyMetres}
-            onChangeWorkItems={setStudyItems}
-            onChangeMaterials={setStudyMats}
-            initialTab={moduleId === 'metres' ? 'metre' : moduleId === 'compositions' ? 'compositions' : moduleId === 'debourse' ? 'debourse' : 'dqe'}
-          />
+          <div className="space-y-3">
+            <div className="bg-white border border-slate-200 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div>
+                <span className="font-semibold text-[#0F2137]">Étude technique persistée dans Firestore</span>
+                <span className="text-slate-500 ml-2">
+                  {activeProjObj ? `Chantier actif : ${activeProjObj.code} — ${activeProjObj.name}` : 'Sélectionnez un chantier pour rattacher les ouvrages.'}
+                </span>
+                {studySavedMsg && <span className="ml-3 text-emerald-700 font-medium">{studySavedMsg}</span>}
+              </div>
+              {isDg && (
+                <button
+                  onClick={handleSaveStudyToFirestore}
+                  disabled={studySaving}
+                  className="px-4 py-1.5 bg-[#0F2137] hover:bg-[#1E3A5F] text-white font-semibold rounded disabled:opacity-50"
+                >
+                  {studySaving ? 'Sauvegarde...' : 'Enregistrer l’étude dans Firestore'}
+                </button>
+              )}
+            </div>
+            <StudyWorkspace
+              title={activeProjObj?.name || `Étude ${company.name}`}
+              clientLabel={company.name}
+              location={activeProjObj?.location || company.country}
+              tvaRate={company.defaultTvaRate}
+              plan={dummyPlan}
+              materials={studyMats}
+              metreLines={studyMetres}
+              workItems={studyItems}
+              onChangeMetre={setStudyMetres}
+              onChangeWorkItems={setStudyItems}
+              onChangeMaterials={setStudyMats}
+              initialTab={moduleId === 'metres' ? 'metre' : moduleId === 'compositions' ? 'compositions' : moduleId === 'debourse' ? 'debourse' : 'dqe'}
+            />
+          </div>
         );
 
       case 'calc_gc':
@@ -643,7 +922,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
         return (
           <GenericCrudModule
             title="Journal de Caisse"
-            subtitle="Suivi des entrées et sorties de caisse terrain rapproché des dépenses."
+            subtitle="Suivi des entrées et sorties de caisse terrain rapproché automatiquement des dépenses espèces."
             kind="cash_entry" codePrefix="CAI" records={ofKind('cash_entry')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
             fields={[
               { key: 'date', label: 'Date', type: 'date', required: true },
@@ -665,26 +944,41 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
 
       case 'materials':
         return (
+          <StockPmpView
+            materials={ofKind('material')}
+            deliveries={ofKind('delivery')}
+            movements={ofKind('stock_movement')}
+            allRecords={records}
+            projects={scopedProjects}
+            activeProjectId={activeProjectId}
+            isDg={isDg}
+            onCreate={onCreateRecord}
+            onUpdate={onUpdateRecord}
+            onDelete={onDeleteRecord}
+          />
+        );
+
+      case 'purchase_requests':
+        return (
           <GenericCrudModule
-            title="Matériaux & Stocks"
-            subtitle="Référentiel MAT-xxx avec seuils d’alerte, prix de référence et stock initial."
-            kind="material" codePrefix="MAT" records={ofKind('material')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
+            title="Demandes d’achat (DA — §19)"
+            subtitle="Exprimées par le terrain et validées par le DG avant toute commande ou engagement financier."
+            kind="purchase_request" codePrefix="DA" records={ofKind('purchase_request')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
             fields={[
-              { key: 'name', label: 'Désignation', type: 'text', required: true },
-              { key: 'category', label: 'Catégorie', type: 'text' },
-              { key: 'unit', label: 'Unité', type: 'select', options: ['sac', 'm3', 'm2', 'ml', 'u', 'kg', 't'] },
-              { key: 'unitPrice', label: 'Prix réf. (FCFA)', type: 'number', required: true },
-              { key: 'initialStock', label: 'Stock initial', type: 'number' },
-              { key: 'minStock', label: 'Seuil d’alerte', type: 'number' },
+              { key: 'date', label: 'Date', type: 'date', required: true },
+              { key: 'materialCode', label: 'Matériau / Désignation', type: 'reference', refKind: 'material', required: true },
+              { key: 'qty', label: 'Quantité demandée', type: 'number', required: true },
+              { key: 'urgency', label: 'Urgence', type: 'select', options: ['Normale', 'Urgente', 'Critique'] },
+              { key: 'justification', label: 'Justification chantier', type: 'textarea', required: true },
             ]}
             columns={[
-              { key: 'name', label: 'Matériau' },
-              { key: 'category', label: 'Catégorie' },
-              { key: 'unit', label: 'Unité', align: 'center' },
-              { key: 'unitPrice', label: 'PU réf.', align: 'right', format: 'fcfa' },
-              { key: 'minStock', label: 'Seuil', align: 'right', format: 'number' },
+              { key: 'date', label: 'Date' },
+              { key: 'materialCode', label: 'Matériau' },
+              { key: 'qty', label: 'Qté', align: 'right', format: 'number' },
+              { key: 'urgency', label: 'Urgence' },
+              { key: 'justification', label: 'Justification' },
             ]}
-            statusOptions={['actif', 'rupture']}
+            statusOptions={['en_attente', 'valide', 'refuse']}
             onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
           />
         );
@@ -693,12 +987,12 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
         return (
           <GenericCrudModule
             title="Bons de Commande (BC)"
-            subtitle="Commandes validées auprès des fournisseurs (génèrent un engagement financier)."
+            subtitle="Commandes validées auprès des fournisseurs (génèrent un engagement financier unique)."
             kind="purchase_order" codePrefix="BC" records={ofKind('purchase_order')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
             fields={[
               { key: 'date', label: 'Date', type: 'date', required: true },
               { key: 'supplier', label: 'Fournisseur', type: 'reference', refKind: 'supplier', required: true },
-              { key: 'materialCode', label: 'Matériau', type: 'reference', refKind: 'material' },
+              { key: 'materialCode', label: 'Matériau', type: 'reference', refKind: 'material', required: true },
               { key: 'qty', label: 'Quantité commandée', type: 'number', required: true },
               { key: 'totalAmount', label: 'Montant total (FCFA)', type: 'number', required: true },
               { key: 'notes', label: 'Conditions / délai livraison', type: 'text' },
@@ -717,35 +1011,79 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
 
       case 'deliveries':
         return (
-          <GenericCrudModule
-            title="Approvisionnements & Livraisons"
-            subtitle="Réceptions partielles ou complètes liées aux bons de commande."
-            kind="delivery" codePrefix="LIV" records={ofKind('delivery')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
-            fields={[
-              { key: 'date', label: 'Date réception', type: 'date', required: true },
-              { key: 'purchaseOrderRef', label: 'Bon de commande lié', type: 'reference', refKind: 'purchase_order' },
-              { key: 'materialCode', label: 'Matériau', type: 'reference', refKind: 'material', required: true },
-              { key: 'qtyReceived', label: 'Quantité reçue', type: 'number', required: true },
-              { key: 'blNumber', label: 'N° Bon de livraison', type: 'text' },
-              { key: 'receiver', label: 'Réceptionnaire', type: 'text' },
-            ]}
-            columns={[
-              { key: 'date', label: 'Date' },
-              { key: 'blNumber', label: 'N° BL' },
-              { key: 'materialCode', label: 'Matériau' },
-              { key: 'qtyReceived', label: 'Qté reçue', align: 'right', format: 'number' },
-              { key: 'receiver', label: 'Réceptionnaire' },
-            ]}
-            statusOptions={['en_attente', 'valide']}
-            onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
-          />
+          <div className="space-y-5">
+            {poBalances.length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 text-sm font-bold text-[#0F2137]">
+                  Solde des bons de commande & livraisons partielles (§39)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="px-3 py-2 text-left">BC</th>
+                        <th className="px-3 py-2 text-left">Fournisseur</th>
+                        <th className="px-3 py-2 text-left">Matériau</th>
+                        <th className="px-3 py-2 text-right">Commandé</th>
+                        <th className="px-3 py-2 text-right">Livré</th>
+                        <th className="px-3 py-2 text-right">Reste</th>
+                        <th className="px-3 py-2 text-left">Contrôle</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {poBalances.map((b) => (
+                        <tr key={b.id}>
+                          <td className="px-3 py-2 font-mono">{b.code}</td>
+                          <td className="px-3 py-2">{b.supplier}</td>
+                          <td className="px-3 py-2 font-mono">{b.materialCode}</td>
+                          <td className="px-3 py-2 text-right font-mono">{b.orderedQty}</td>
+                          <td className="px-3 py-2 text-right font-mono">{b.deliveredQty}</td>
+                          <td className="px-3 py-2 text-right font-mono font-semibold">{b.remainingQty}</td>
+                          <td className={`px-3 py-2 font-medium ${b.overDelivered ? 'text-red-700' : b.remainingQty <= 0 ? 'text-emerald-700' : 'text-amber-700'}`}>
+                            {b.overDelivered ? 'Excédentaire' : b.remainingQty <= 0 ? 'Soldé' : 'Partiel'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            <GenericCrudModule
+              title="Livraisons & Réceptions (LIV)"
+              subtitle="Valider une livraison crée automatiquement une entrée en stock valorisée au PMP."
+              kind="delivery" codePrefix="LIV" records={ofKind('delivery')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
+              fields={[
+                { key: 'date', label: 'Date réception', type: 'date', required: true },
+                { key: 'purchaseOrderRef', label: 'Bon de commande lié', type: 'reference', refKind: 'purchase_order' },
+                { key: 'materialCode', label: 'Matériau', type: 'reference', refKind: 'material', required: true },
+                { key: 'qtyReceived', label: 'Quantité reçue', type: 'number', required: true },
+                { key: 'unitPrice', label: 'Prix livré unitaire (FCFA)', type: 'number' },
+                { key: 'blNumber', label: 'N° Bon de livraison', type: 'text' },
+                { key: 'receiver', label: 'Réceptionnaire', type: 'text' },
+              ]}
+              columns={[
+                { key: 'date', label: 'Date' },
+                { key: 'blNumber', label: 'N° BL' },
+                { key: 'purchaseOrderRef', label: 'BC' },
+                { key: 'materialCode', label: 'Matériau' },
+                { key: 'qtyReceived', label: 'Qté reçue', align: 'right', format: 'number' },
+              ]}
+              statusOptions={['en_attente', 'valide']}
+              onCreate={onCreateRecord}
+              onUpdate={onUpdateRecord}
+              onDelete={onDeleteRecord}
+              onValidateRecord={handleDeliveryValidated}
+            />
+          </div>
         );
 
       case 'stock_out':
         return (
           <GenericCrudModule
-            title="Mouvements & Sorties de stock"
-            subtitle="Entrées, sorties consommées et ajustements d’inventaire valorisés."
+            title="Mouvements & Sorties de stock (STK)"
+            subtitle="Entrées, sorties consommées liées à un lot/ouvrage et ajustements d’inventaire."
             kind="stock_movement" codePrefix="STK" records={ofKind('stock_movement')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
             fields={[
               { key: 'date', label: 'Date', type: 'date', required: true },
@@ -759,6 +1097,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
               { key: 'date', label: 'Date' },
               { key: 'type', label: 'Type' },
               { key: 'materialCode', label: 'Matériau' },
+              { key: 'lot', label: 'Lot / Transfert' },
               { key: 'qty', label: 'Qté', align: 'right', format: 'number' },
               { key: 'totalValue', label: 'Valeur', align: 'right', format: 'fcfa' },
             ]}
@@ -773,7 +1112,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
             <PlanningGantt tasks={ofKind('task')} />
             <GenericCrudModule
               title="Tâches & Planning"
-              subtitle="Organisation des travaux, responsables, échéances et pourcentages d’avancement."
+              subtitle="Organisation des travaux, dépendances, échéances et pourcentages d’avancement."
               kind="task" codePrefix="TAC" records={ofKind('task')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
               fields={[
                 { key: 'title', label: 'Intitulé de la tâche', type: 'text', required: true },
@@ -825,21 +1164,24 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
       case 'progress':
         return (
           <GenericCrudModule
-            title={moduleId === 'progress' ? 'Avancement des travaux' : 'Suivi journalier (23_SUIVI_JOURNALIER)'}
-            subtitle="Saisie terrain quotidienne : météo, effectifs, quantités exécutées, difficultés et prévisions."
+            title={moduleId === 'progress' ? 'Avancement des travaux par ouvrage' : 'Suivi journalier (23_SUIVI_JOURNALIER)'}
+            subtitle="Météo, effectif, code ouvrage OUV, quantités exécutées, engins, difficultés et prévisions du lendemain."
             kind="daily_log" codePrefix="JRN" records={ofKind('daily_log')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
             fields={[
               { key: 'date', label: 'Date', type: 'date', required: true },
+              { key: 'dayNumber', label: 'N° jour', type: 'number' },
               { key: 'weather', label: 'Météo', type: 'select', options: WEATHER_OPTIONS },
               { key: 'headcount', label: 'Effectif présent', type: 'number' },
+              { key: 'workItemCode', label: 'Code ouvrage (OUV)', type: 'reference', refKind: 'work_item' },
               { key: 'activity', label: 'Travaux exécutés', type: 'text', required: true },
               { key: 'qtyDone', label: 'Quantité réalisée', type: 'number' },
-              { key: 'difficulties', label: 'Difficultés / Observations', type: 'textarea' },
+              { key: 'equipmentHours', label: 'Heures engins / matériel', type: 'text' },
+              { key: 'difficulties', label: 'Difficultés / Décisions / Prévisions lendemain', type: 'textarea' },
             ]}
             columns={[
               { key: 'date', label: 'Date' },
               { key: 'weather', label: 'Météo' },
-              { key: 'headcount', label: 'Effectif', align: 'right', format: 'number' },
+              { key: 'workItemCode', label: 'OUV' },
               { key: 'activity', label: 'Travaux' },
               { key: 'qtyDone', label: 'Qté', align: 'right', format: 'number' },
             ]}
@@ -848,12 +1190,43 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
           />
         );
 
-      case 'situations':
+      case 'situations': {
+        const sitRecords = ofKind('situation');
         return (
           <GenericCrudModule
-            title="Situations & Attachements"
-            subtitle="Calcul automatique : quantité période, montant, retenue de garantie et net à payer."
-            kind="situation" codePrefix="SIT" records={ofKind('situation')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
+            title="Situations & Attachements (§40.3)"
+            subtitle="Quantité période, montant HT, retenue de garantie et net à payer (figé après validation)."
+            kind="situation" codePrefix="SIT" records={sitRecords} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
+            extraHeaderAction={
+              sitRecords.length > 0 ? (
+                <button
+                  onClick={() =>
+                    exportSituationsToPdf({
+                      companyName: company.name,
+                      projectName: activeProjObj?.name || 'Multi-chantiers',
+                      tvaRate: company.defaultTvaRate,
+                      rows: sitRecords.map((s) => ({
+                        code: s.code,
+                        period: String(s.payload.period || ''),
+                        designation: String(s.payload.designation || ''),
+                        prevQty: Number(s.payload.prevQty || 0),
+                        cumQty: Number(s.payload.cumQty || 0),
+                        periodQty: Number(s.payload.periodQty || 0),
+                        unitPrice: Number(s.payload.unitPrice || 0),
+                        periodAmount: Number(s.payload.periodAmount || 0),
+                        retentionPct: Number(s.payload.retentionPct || 5),
+                        retentionAmount: Number(s.payload.retentionAmount || 0),
+                        netPayable: Number(s.payload.netPayable || 0),
+                        status: s.status,
+                      })),
+                    })
+                  }
+                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#0F2137] text-white rounded-md hover:bg-[#1E3A5F] whitespace-nowrap"
+                >
+                  <FileText className="w-3.5 h-3.5" /> PDF Officiel
+                </button>
+              ) : undefined
+            }
             fields={[
               { key: 'period', label: 'Période / N° situation', type: 'text', required: true },
               { key: 'designation', label: 'Ouvrage / Lot', type: 'text', required: true },
@@ -870,6 +1243,62 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
               { key: 'netPayable', label: 'Net à payer', align: 'right', format: 'fcfa' },
             ]}
             statusOptions={['brouillon', 'validee']}
+            onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
+          />
+        );
+      }
+
+      case 'quality':
+        return (
+          <GenericCrudModule
+            title="Contrôle Qualité & Sécurité (QHSE — §14)"
+            subtitle="Fiches de contrôle matériaux/ouvrages, non-conformités, sécurité, EPI et actions préventives."
+            kind="inspection" codePrefix="QUA" records={ofKind('inspection')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
+            fields={[
+              { key: 'date', label: 'Date', type: 'date', required: true },
+              { key: 'category', label: 'Domaine', type: 'select', options: ['Contrôle matériaux', 'Contrôle ouvrage', 'Non-conformité', 'Sécurité / EPI', 'Accident / Incident HSE'] },
+              { key: 'severity', label: 'Gravité', type: 'select', options: ['faible', 'moyenne', 'critique'] },
+              { key: 'title', label: 'Objet du contrôle', type: 'text', required: true },
+              { key: 'owner', label: 'Responsable', type: 'text' },
+              { key: 'dueDate', label: 'Échéance action', type: 'date' },
+              { key: 'correctiveAction', label: 'Observation & action corrective', type: 'textarea' },
+            ]}
+            columns={[
+              { key: 'date', label: 'Date' },
+              { key: 'category', label: 'Domaine' },
+              { key: 'severity', label: 'Gravité' },
+              { key: 'title', label: 'Objet' },
+              { key: 'owner', label: 'Responsable' },
+            ]}
+            statusOptions={['ouvert', 'en_cours', 'resolu', 'cloture']}
+            onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
+          />
+        );
+
+      case 'incidents':
+        return (
+          <GenericCrudModule
+            title="Événements, Imprévus & Instructions (§20)"
+            subtitle="Pluies, inondations, pannes, retards de livraison, jours de marché, impact délai et actions."
+            kind="incident" codePrefix="EVT" records={ofKind('incident')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
+            fields={[
+              { key: 'date', label: 'Date', type: 'date', required: true },
+              { key: 'type', label: 'Type d’événement', type: 'select', options: ['Pluie / Intempérie', 'Panne matériel', 'Retard livraison', 'Difficulté d’accès', 'Arrêt de travaux', 'Instruction DG', 'Autre imprévu'] },
+              { key: 'severity', label: 'Gravité', type: 'select', options: ['faible', 'moyenne', 'critique'] },
+              { key: 'title', label: 'Description courte', type: 'text', required: true },
+              { key: 'delayDays', label: 'Impact délai (jours)', type: 'number' },
+              { key: 'owner', label: 'Responsable', type: 'text' },
+              { key: 'dueDate', label: 'Échéance', type: 'date' },
+              { key: 'correctiveAction', label: 'Décision / Action corrective', type: 'textarea' },
+            ]}
+            columns={[
+              { key: 'date', label: 'Date' },
+              { key: 'type', label: 'Type' },
+              { key: 'title', label: 'Description' },
+              { key: 'delayDays', label: 'Retard (j)', align: 'right', format: 'number' },
+              { key: 'owner', label: 'Responsable' },
+            ]}
+            statusOptions={['ouvert', 'en_cours', 'resolu', 'cloture']}
             onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
           />
         );
@@ -922,38 +1351,11 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
         );
       }
 
-      case 'incidents':
-        return (
-          <GenericCrudModule
-            title="Incidents, Qualité, Sécurité & Instructions"
-            subtitle="Registre des imprévus (pluies, pannes, retards), non-conformités, EPI et actions correctives."
-            kind="incident" codePrefix="INC" records={ofKind('incident')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg} requireProject
-            fields={[
-              { key: 'date', label: 'Date', type: 'date', required: true },
-              { key: 'type', label: 'Type', type: 'select', options: ['Incident', 'Instruction DG', 'Intempérie / Imprévu', 'Qualité', 'Sécurité / EPI'] },
-              { key: 'severity', label: 'Gravité', type: 'select', options: ['faible', 'moyenne', 'critique'] },
-              { key: 'title', label: 'Description courte', type: 'text', required: true },
-              { key: 'owner', label: 'Responsable action', type: 'text' },
-              { key: 'dueDate', label: 'Échéance', type: 'date' },
-              { key: 'correctiveAction', label: 'Action corrective / préventive', type: 'textarea' },
-            ]}
-            columns={[
-              { key: 'date', label: 'Date' },
-              { key: 'type', label: 'Type' },
-              { key: 'severity', label: 'Gravité' },
-              { key: 'title', label: 'Objet' },
-              { key: 'owner', label: 'Responsable' },
-            ]}
-            statusOptions={['ouvert', 'en_cours', 'resolu', 'cloture']}
-            onCreate={onCreateRecord} onUpdate={onUpdateRecord} onDelete={onDeleteRecord}
-          />
-        );
-
       case 'documents':
         return (
           <GenericCrudModule
-            title="Documents, Photos & Matériel"
-            subtitle="Classement documentaire (contrats, plans, PV, photos) et suivi du matériel/équipements."
+            title="Documents administratifs & techniques (DOC)"
+            subtitle="Classement documentaire : contrats, devis, factures, plans, attachements, PV et fiches techniques."
             kind="document" codePrefix="DOC" records={ofKind('document')} allRecords={records} projects={scopedProjects} activeProjectId={activeProjectId} isDg={isDg}
             fields={[
               { key: 'date', label: 'Date', type: 'date', required: true },
@@ -973,12 +1375,23 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
           />
         );
 
+      case 'messaging':
+        return (
+          <MessagingPanel
+            profile={profile}
+            projects={scopedProjects}
+            activeProjectId={activeProjectId}
+            messages={ofKind('message')}
+            onCreate={onCreateRecord}
+          />
+        );
+
       case 'controls':
         return (
           <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200">
               <h2 className="text-lg font-bold text-[#0F2137]">Contrôles automatiques de cohérence (32_CONTROLES)</h2>
-              <p className="text-xs text-slate-600 mt-0.5">{coherenceIssues.length} point(s) détecté(s) sur les données enregistrées.</p>
+              <p className="text-xs text-slate-600 mt-0.5">{coherenceIssues.length} anomalie(s) ou point(s) d’attention détecté(s) sur les données enregistrées.</p>
             </div>
             <div className="divide-y divide-slate-100">
               {coherenceIssues.length === 0 ? (
@@ -986,7 +1399,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
               ) : (
                 coherenceIssues.map((iss) => (
                   <div key={iss.id} className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-                    <div>
+                    <div className="max-w-2xl">
                       <div className="font-semibold text-[#0F2137]">
                         <span className={`mr-2 ${iss.severity === 'critique' ? 'text-red-700' : iss.severity === 'avertissement' ? 'text-amber-700' : 'text-slate-500'}`}>
                           [{iss.severity.toUpperCase()}]
@@ -994,6 +1407,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                         {iss.title}
                       </div>
                       <div className="text-slate-600 mt-0.5">{iss.module} · {iss.detail}</div>
+                      <div className="text-[11px] text-[#0F2137]/80 mt-0.5">Action recommandée : {iss.recommendedAction}</div>
                     </div>
                     <button onClick={() => setModuleId(iss.targetRoute)} className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded hover:bg-slate-50">
                       Corriger →
@@ -1017,12 +1431,26 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
               role: profile.role,
               chantiers: scopedProjects.map((p) => ({ code: p.code, name: p.name, status: p.status, budget: p.initialBudget, contract: p.contractAmount })),
               finances: fin,
+              stocksPmp: stockPmpSummary.slice(0, 20),
+              soldesBc: poBalances.slice(0, 15),
               alertesCoherence: coherenceIssues.slice(0, 15),
               nbOuvriers: ofKind('employee').length,
-              nbMateriaux: ofKind('material').length,
+              sousTraitants: ofKind('subcontractor').slice(0, 10).map((s) => ({ code: s.code, ...s.payload })),
+              equipements: ofKind('equipment').slice(0, 10).map((eq) => ({ code: eq.code, status: eq.status, ...eq.payload })),
               taches: ofKind('task').slice(0, 20).map((t) => ({ code: t.code, ...t.payload })),
               depenses: ofKind('expense').slice(0, 20).map((e) => ({ code: e.code, status: e.status, ...e.payload })),
+              journalRecent: ofKind('daily_log').slice(0, 10).map((l) => ({ code: l.code, ...l.payload })),
             }}
+          />
+        );
+
+      case 'excel_import':
+        return (
+          <ExcelImportWizard
+            projects={scopedProjects}
+            existingRecords={records}
+            onCreateRecord={onCreateRecord}
+            onWriteAudit={onWriteAudit}
           />
         );
 
@@ -1047,7 +1475,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                 {ofKind('audit_log').length === 0 ? (
                   <div className="p-6 text-center text-slate-500">Aucune opération journalisée pour le moment.</div>
                 ) : (
-                  ofKind('audit_log').slice(0, 40).map((log) => (
+                  ofKind('audit_log').slice(0, 50).map((log) => (
                     <div key={log.id} className="px-4 py-2.5 flex items-center justify-between gap-2">
                       <div>
                         <span className="font-mono text-[10px] text-slate-500 mr-2">{log.code}</span>
@@ -1071,12 +1499,10 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
 
   return (
     <div className="min-h-screen flex bg-[#F4F6F9]">
-      {/* Mobile overlay */}
       {sidebarOpen && <div className="fixed inset-0 bg-slate-900/50 z-40 lg:hidden" onClick={() => setSidebarOpen(false)} />}
 
-      {/* Sidebar Navy */}
       <aside
-        className={`fixed lg:sticky top-0 left-0 z-50 h-screen w-[256px] bg-[#0F2137] text-slate-200 flex flex-col shrink-0 transition-transform lg:translate-x-0 ${
+        className={`fixed lg:sticky top-0 left-0 z-50 h-screen w-[258px] bg-[#0F2137] text-slate-200 flex flex-col shrink-0 transition-transform lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
@@ -1101,6 +1527,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                       key={n.id}
                       onClick={() => {
                         setModuleId(n.id);
+                        setDetailProjectId(null);
                         setSidebarOpen(false);
                       }}
                       className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap truncate ${
@@ -1123,7 +1550,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
             onClick={onBackToPublic}
             className="w-full flex items-center gap-2 px-2.5 py-2 rounded text-slate-300 hover:bg-white/10 hover:text-white"
           >
-            <ArrowLeft className="w-3.5 h-3.5" /> Espace Public
+            <ArrowLeft className="w-3.5 h-3.5" /> Page d’accueil
           </button>
           <button
             onClick={onSignOut}
@@ -1134,7 +1561,6 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
         </div>
       </aside>
 
-      {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
         <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -1146,8 +1572,11 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
             </div>
             <select
               value={activeProjectId}
-              onChange={(e) => setActiveProjectId(e.target.value)}
-              className="text-xs px-2.5 py-1.5 border border-slate-300 rounded bg-slate-50 text-[#0F2137] font-medium max-w-[200px]"
+              onChange={(e) => {
+                setActiveProjectId(e.target.value);
+                setDetailProjectId(null);
+              }}
+              className="text-xs px-2.5 py-1.5 border border-slate-300 rounded bg-slate-50 text-[#0F2137] font-medium max-w-[210px]"
             >
               {isDg && <option value="all">Tous les chantiers</option>}
               {scopedProjects.map((p) => (
@@ -1156,16 +1585,63 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
             </select>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-3 shrink-0 relative">
             <div className="hidden md:flex relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 value={globalSearch}
                 onChange={(e) => setGlobalSearch(e.target.value)}
                 placeholder="Recherche globale..."
-                className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-md w-48 focus:outline-none focus:border-[#EA580C]"
+                className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-md w-44 focus:outline-none focus:border-[#EA580C]"
               />
             </div>
+
+            <button
+              onClick={() => setShowNotifs(!showNotifs)}
+              className="relative p-2 rounded-md hover:bg-slate-100 text-[#0F2137]"
+              title="Notifications intelligentes"
+            >
+              <Bell className="w-4 h-4" />
+              {coherenceIssues.length > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[#EA580C] text-white text-[10px] font-bold flex items-center justify-center">
+                  {coherenceIssues.length > 9 ? '9+' : coherenceIssues.length}
+                </span>
+              )}
+            </button>
+
+            {showNotifs && (
+              <div className="absolute right-0 top-12 w-80 sm:w-96 bg-white border border-slate-200 rounded-lg shadow-xl z-50 overflow-hidden">
+                <div className="px-4 py-2.5 bg-[#0F2137] text-white flex items-center justify-between text-xs font-semibold">
+                  <span>Notifications intelligentes ({coherenceIssues.length})</span>
+                  <button onClick={() => setShowNotifs(false)}><X className="w-3.5 h-3.5" /></button>
+                </div>
+                <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 text-xs">
+                  {coherenceIssues.length === 0 ? (
+                    <div className="p-4 text-center text-slate-500">Aucune alerte active.</div>
+                  ) : (
+                    coherenceIssues.slice(0, 8).map((iss) => (
+                      <button
+                        key={iss.id}
+                        onClick={() => {
+                          setShowNotifs(false);
+                          setModuleId(iss.targetRoute);
+                        }}
+                        className="w-full text-left px-4 py-2.5 hover:bg-slate-50 block"
+                      >
+                        <div className="font-semibold text-[#0F2137]">
+                          <span className={iss.severity === 'critique' ? 'text-red-700 mr-1' : 'text-amber-700 mr-1'}>
+                            {iss.severity === 'critique' ? '●' : '▲'}
+                          </span>
+                          {iss.title}
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate">{iss.detail}</div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="text-right text-xs hidden sm:block leading-tight">
               <div className="font-semibold text-[#0F2137] truncate max-w-[140px]">{profile.displayName}</div>
               <div className="text-[11px] text-slate-500">{isDg ? 'Directeur Général' : 'Chef chantier'}</div>

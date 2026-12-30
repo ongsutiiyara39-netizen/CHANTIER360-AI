@@ -270,3 +270,85 @@ export function exportTableToExcel(filename: string, sheetName: string, headers:
   XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
   XLSX.writeFile(wb, `CHANTIER360_${filename}.xlsx`);
 }
+
+export function exportSituationsToPdf(params: {
+  companyName: string;
+  projectName: string;
+  tvaRate: number;
+  rows: Array<{
+    code: string;
+    period: string;
+    designation: string;
+    prevQty: number;
+    cumQty: number;
+    periodQty: number;
+    unitPrice: number;
+    periodAmount: number;
+    retentionPct: number;
+    retentionAmount: number;
+    netPayable: number;
+    status: string;
+  }>;
+}) {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  doc.setFillColor(15, 33, 55);
+  doc.rect(0, 0, 297, 26, 'F');
+  doc.setFillColor(234, 88, 12);
+  doc.rect(0, 26, 297, 2, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(15);
+  doc.setFont('helvetica', 'bold');
+  doc.text('CHANTIER360 AI — SITUATION / ATTACHEMENT DE TRAVAUX', 14, 12);
+  doc.setFontSize(9);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`${params.companyName} · Chantier : ${params.projectName}`, 14, 19);
+  doc.text(`Édité le ${new Date().toLocaleDateString('fr-FR')}`, 283, 19, { align: 'right' });
+
+  const totalPeriodHt = params.rows.reduce((s, r) => s + r.periodAmount, 0);
+  const totalTva = Math.round((totalPeriodHt * params.tvaRate) / 100);
+  const totalRetention = params.rows.reduce((s, r) => s + r.retentionAmount, 0);
+  const totalNet = totalPeriodHt + totalTva - totalRetention;
+
+  autoTable(doc, {
+    startY: 34,
+    head: [['Code', 'Période', 'Désignation', 'Cum. préc.', 'Cum. act.', 'Qté période', 'PU HT', 'Montant HT', 'Retenue', 'Net HT', 'Statut']],
+    body: params.rows.map((r) => [
+      r.code,
+      r.period,
+      r.designation,
+      formatNum(r.prevQty, 2),
+      formatNum(r.cumQty, 2),
+      formatNum(r.periodQty, 2),
+      formatFcfa(r.unitPrice),
+      formatFcfa(r.periodAmount),
+      `${r.retentionPct}% (${formatFcfa(r.retentionAmount)})`,
+      formatFcfa(r.netPayable),
+      r.status,
+    ]),
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
+    headStyles: { fillColor: [15, 33, 55], textColor: 255 },
+    columnStyles: {
+      3: { halign: 'right' }, 4: { halign: 'right' }, 5: { halign: 'right' },
+      6: { halign: 'right' }, 7: { halign: 'right' }, 8: { halign: 'right' }, 9: { halign: 'right' },
+    },
+  });
+
+  const finalY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 120;
+  doc.setTextColor(15, 33, 55);
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'bold');
+  doc.text(`Total Période HT : ${formatFcfa(totalPeriodHt)}`, 283, finalY + 10, { align: 'right' });
+  doc.text(`TVA (${params.tvaRate}%) : ${formatFcfa(totalTva)}`, 283, finalY + 16, { align: 'right' });
+  doc.text(`Retenues de garantie : − ${formatFcfa(totalRetention)}`, 283, finalY + 22, { align: 'right' });
+  doc.setTextColor(234, 88, 12);
+  doc.setFontSize(11);
+  doc.text(`NET À PAYER TTC : ${formatFcfa(totalNet)}`, 283, finalY + 30, { align: 'right' });
+
+  doc.setTextColor(100, 116, 139);
+  doc.setFontSize(7.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Situation figée après validation DG. Toute correction s’effectue par révision ou nouvelle situation.', 14, 198);
+
+  doc.save(`CHANTIER360_SITUATION_${params.projectName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 30)}.pdf`);
+}
+

@@ -38,6 +38,7 @@ interface GenericCrudModuleProps {
   onCreate: (input: { kind: RecordKind; projectId: string; code: string; status: string; payload: Record<string, unknown> }) => Promise<void>;
   onUpdate: (rec: BusinessRecord, patch: { code?: string; status?: string; payload?: Record<string, unknown> }) => Promise<void>;
   onDelete?: (rec: BusinessRecord) => Promise<void>;
+  onValidateRecord?: (rec: BusinessRecord) => Promise<void>;
   extraHeaderAction?: React.ReactNode;
 }
 
@@ -58,6 +59,7 @@ export const GenericCrudModule: React.FC<GenericCrudModuleProps> = ({
   onCreate,
   onUpdate,
   onDelete,
+  onValidateRecord,
   extraHeaderAction,
 }) => {
   const [search, setSearch] = useState('');
@@ -143,6 +145,14 @@ export const GenericCrudModule: React.FC<GenericCrudModuleProps> = ({
         cleaned.periodAmount = periodAmount;
         cleaned.retentionAmount = Math.round((periodAmount * retPct) / 100);
         cleaned.netPayable = periodAmount - Number(cleaned.retentionAmount);
+      }
+      if (kind === 'subcontractor') {
+        const contractAmt = Number(cleaned.contractAmount || 0);
+        const retPct = Number(cleaned.retentionPct || 5);
+        const paidAmt = Number(cleaned.paidAmount || 0);
+        const retention = Math.round((contractAmt * retPct) / 100);
+        cleaned.retentionAmount = retention;
+        cleaned.balanceDue = Math.max(0, contractAmt - retention - paidAmt);
       }
 
       if (editing) {
@@ -298,7 +308,10 @@ export const GenericCrudModule: React.FC<GenericCrudModuleProps> = ({
                       <div className="inline-flex items-center gap-1.5">
                         {isDg && r.status !== 'valide' && r.status !== 'validee' && r.status !== 'paye' && statusOptions.includes('valide') && (
                           <button
-                            onClick={() => onUpdate(r, { status: 'valide' })}
+                            onClick={async () => {
+                              await onUpdate(r, { status: 'valide' });
+                              if (onValidateRecord) await onValidateRecord(r);
+                            }}
                             title="Valider"
                             className="p-1 text-emerald-700 hover:bg-emerald-50 rounded"
                           >

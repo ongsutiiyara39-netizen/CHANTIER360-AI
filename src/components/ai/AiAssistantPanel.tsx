@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Send, Camera, FileEdit, TrendingUp, AlertCircle } from 'lucide-react';
+import { Send, Camera, FileEdit, TrendingUp, AlertCircle, GitCompare } from 'lucide-react';
 import { exportTextReportToPdf } from '../../engines/exports';
 
 interface AiAssistantPanelProps {
@@ -34,7 +34,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   companyName,
   projectName,
 }) => {
-  const [tab, setTab] = useState<'chat' | 'photo' | 'courrier' | 'previsions'>('chat');
+  const [tab, setTab] = useState<'chat' | 'photo' | 'compare' | 'courrier' | 'previsions'>('chat');
 
   // Chat state
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -55,6 +55,16 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   const [photoPrompt, setPhotoPrompt] = useState('Décris les travaux visibles, relève les défauts apparents et propose les points de contrôle.');
   const [photoResult, setPhotoResult] = useState('');
   const [photoLoading, setPhotoLoading] = useState(false);
+
+  // Compare Before/After photo state (§13.2)
+  const [beforeBase64, setBeforeBase64] = useState<string | null>(null);
+  const [beforeMime, setBeforeMime] = useState<'image/jpeg' | 'image/png' | 'image/webp'>('image/jpeg');
+  const [beforeDate, setBeforeDate] = useState('');
+  const [afterBase64, setAfterBase64] = useState<string | null>(null);
+  const [afterMime, setAfterMime] = useState<'image/jpeg' | 'image/png' | 'image/webp'>('image/jpeg');
+  const [afterDate, setAfterDate] = useState('');
+  const [compareResult, setCompareResult] = useState('');
+  const [compareLoading, setCompareLoading] = useState(false);
 
   // Document drafting state
   const [docType, setDocType] = useState('Demande de paiement / Décompte');
@@ -140,6 +150,46 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
     }
   };
 
+  const readImageFile = (
+    file: File | undefined,
+    setData: (s: string) => void,
+    setMime: (m: 'image/jpeg' | 'image/png' | 'image/webp') => void
+  ) => {
+    if (!file) return;
+    setMime(file.type === 'image/png' ? 'image/png' : file.type === 'image/webp' ? 'image/webp' : 'image/jpeg');
+    const reader = new FileReader();
+    reader.onload = () => setData(String(reader.result || ''));
+    reader.readAsDataURL(file);
+  };
+
+  const runPhotoCompare = async () => {
+    if (!beforeBase64 || !afterBase64) return;
+    setCompareLoading(true);
+    setCompareResult('');
+    try {
+      const resp = await fetch('/api/ai/compare-photos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          beforeBase64,
+          beforeMime,
+          afterBase64,
+          afterMime,
+          beforeDate,
+          afterDate,
+          projectContext: projectName || companyName || 'Chantier',
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok) throw new Error(json.error || 'Erreur comparaison photo.');
+      setCompareResult(json.comparison);
+    } catch (err) {
+      setCompareResult(`Erreur : ${err instanceof Error ? err.message : 'inconnue'}`);
+    } finally {
+      setCompareLoading(false);
+    }
+  };
+
   const runDraftDoc = async () => {
     if (!docDetails.trim()) return;
     setDocLoading(true);
@@ -195,9 +245,10 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
           <h3 className="text-sm font-bold text-[#0F2137]">Assistant intelligent CHANTIER360 AI</h3>
           <p className="text-[11px] text-slate-500">Connecté aux données autorisées · Ne valide jamais automatiquement une opération.</p>
         </div>
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
           <button onClick={() => setTab('chat')} className={`px-3 py-1 rounded ${tab === 'chat' ? 'bg-white shadow-sm text-[#0F2137] font-medium' : 'text-slate-600'}`}>Conversation</button>
           <button onClick={() => setTab('photo')} className={`px-3 py-1 rounded flex items-center gap-1 ${tab === 'photo' ? 'bg-white shadow-sm text-[#0F2137] font-medium' : 'text-slate-600'}`}><Camera className="w-3.5 h-3.5" /> Photo</button>
+          <button onClick={() => setTab('compare')} className={`px-3 py-1 rounded flex items-center gap-1 ${tab === 'compare' ? 'bg-white shadow-sm text-[#0F2137] font-medium' : 'text-slate-600'}`}><GitCompare className="w-3.5 h-3.5" /> Avant/Après</button>
           <button onClick={() => setTab('courrier')} className={`px-3 py-1 rounded flex items-center gap-1 ${tab === 'courrier' ? 'bg-white shadow-sm text-[#0F2137] font-medium' : 'text-slate-600'}`}><FileEdit className="w-3.5 h-3.5" /> Courriers</button>
           {role !== 'public' && (
             <button onClick={() => setTab('previsions')} className={`px-3 py-1 rounded flex items-center gap-1 ${tab === 'previsions' ? 'bg-white shadow-sm text-[#0F2137] font-medium' : 'text-slate-600'}`}><TrendingUp className="w-3.5 h-3.5" /> Prévisions</button>
@@ -291,6 +342,38 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <span>Une photographie ne certifie jamais la résistance d’une structure, la qualité interne du béton ni le ferraillage caché.</span>
           </div>
+        </div>
+      )}
+
+      {tab === 'compare' && (
+        <div className="p-4 space-y-4 text-xs">
+          <p className="text-slate-600">Comparez une photographie initiale et une photographie récente pour identifier les évolutions visuelles (§13.2). Toute estimation reste indicative et doit être confirmée par métré terrain.</p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="p-3 border border-slate-200 rounded-lg space-y-2">
+              <div className="font-semibold text-[#0F2137]">Photo AVANT (initiale / intermédiaire)</div>
+              <input type="date" value={beforeDate} onChange={(e) => setBeforeDate(e.target.value)} className="w-full px-2 py-1.5 border border-slate-300 rounded" />
+              <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => readImageFile(e.target.files?.[0], setBeforeBase64, setBeforeMime)} className="text-xs w-full" />
+              {beforeBase64 && <img src={beforeBase64} alt="Avant" className="max-h-48 w-full object-contain rounded border border-slate-200" />}
+            </div>
+            <div className="p-3 border border-slate-200 rounded-lg space-y-2">
+              <div className="font-semibold text-[#0F2137]">Photo APRÈS (récente)</div>
+              <input type="date" value={afterDate} onChange={(e) => setAfterDate(e.target.value)} className="w-full px-2 py-1.5 border border-slate-300 rounded" />
+              <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => readImageFile(e.target.files?.[0], setAfterBase64, setAfterMime)} className="text-xs w-full" />
+              {afterBase64 && <img src={afterBase64} alt="Après" className="max-h-48 w-full object-contain rounded border border-slate-200" />}
+            </div>
+          </div>
+          <button
+            onClick={runPhotoCompare}
+            disabled={!beforeBase64 || !afterBase64 || compareLoading}
+            className="px-4 py-2 bg-[#EA580C] hover:bg-[#C2410C] text-white font-semibold rounded disabled:opacity-50"
+          >
+            {compareLoading ? 'Comparaison en cours...' : 'Comparer l’avancement visuel'}
+          </button>
+          {compareResult && (
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded whitespace-pre-wrap leading-relaxed text-slate-800">
+              {compareResult}
+            </div>
+          )}
         </div>
       )}
 
